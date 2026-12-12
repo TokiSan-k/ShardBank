@@ -1,0 +1,16 @@
+# 01 - the three arity-1 operations (ROADMAP 1.4, 1.6), against config/cluster-3x3.yaml.
+# Every account starts at S=10 C=10 (the demo profile); the overdraft penalty is 1.
+# Proves: DEPOSIT_CHECKING adds to checking; WRITE_CHECK at exactly S + C == V takes
+# no penalty, and one more than S + C does - the boundary no invariant would catch.
+# Uses accounts 1-3 only, so it can run before or after the other scenarios.
+set,command,liveNodes
+1,BAL(1),[n1, n2, n3, n4, n5, n6, n7, n8, n9]   # S=10 C=10 (20)
+ ,DEP(1, 5)                                      # C=15
+ ,BAL(1)                                         # S=10 C=15 (25)
+ ,PrintBalance 1                                 # the same on n1, n2 and n3
+2,WC(2, 20)                                      # S + C = 20 = V: no penalty. C = 10 - 20 = -10
+ ,BAL(2)                                         # S=10 C=-10 (0)
+ ,WC(3, 21)                                      # S + C = 20 < 21: penalty. C = 10 - 21 - 1 = -12
+ ,BAL(3)                                         # S=10 C=-12 (-2)
+ ,DEP(0, 5)                                      # INVALID_ARGUMENT: there is no account 0
+ ,PrintDB c1                                     # accounts 1, 2, 3 changed; fees=1 on every c1 node

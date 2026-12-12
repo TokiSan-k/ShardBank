@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Driver logging. The driver's console is its user interface, so only warnings get in
+  the way of it; the client library's per-attempt DEBUG lines are there for when a
+  request misbehaves (set io.shardbank.client to DEBUG).
+-->
+<configuration>
+
+  <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder>
+      <pattern>%d{HH:mm:ss.SSS} %-5level %logger{24} -- %msg%n</pattern>
+    </encoder>
+  </appender>
+
+  <logger name="io.shardbank" level="WARN"/>
+  <logger name="io.grpc" level="WARN"/>
+  <logger name="io.netty" level="WARN"/>
+
+  <root level="WARN">
+    <appender-ref ref="CONSOLE"/>
+  </root>
+
+</configuration>

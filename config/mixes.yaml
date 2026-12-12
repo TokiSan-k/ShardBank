@@ -1,0 +1,33 @@
+# Operation mix profiles for bench/ (ARCHITECTURE 20, ROADMAP 7.1).
+#
+# Named so that a README graph can cite one profile instead of six percentages, and so
+# that two runs are actually comparable. Each profile gives a share of every operation,
+# in percent, summing to 100. All six are required, zeros included: a profile that never
+# mentions TRANSACT_SAVINGS is one nobody has decided about.
+#
+#   BAL BALANCE   DEP DEPOSIT_CHECKING   WC WRITE_CHECK
+#   SP  SEND_PAYMENT   AMG AMALGAMATE   TS TRANSACT_SAVINGS
+#
+# A profile with TS above 0 needs system.enableTransactSavings: true in the cluster's
+# config (config/cluster-3x3-bench.yaml has it). The bench refuses to start otherwise,
+# rather than measure a stream of INVALID_ARGUMENT replies.
+#
+# Account selection and remotePartnerProbability are NOT here: they are orthogonal to
+# the mix and set per run (bench --selection, --remote). Section 16 explains why graph 1
+# holds the mix fixed and sweeps only --remote.
+
+# The default: equal shares of the five requested operations.
+smallbank-uniform:   {BAL: 20, DEP: 20, WC: 20, SP: 20, AMG: 20, TS: 0}
+
+# All six, roughly the original paper's shape. Use for long runs (ARCHITECTURE 7.2).
+smallbank-canonical: {BAL: 15, DEP: 15, WC: 15, SP: 25, AMG: 15, TS: 15}
+
+# For the consistency-level comparison (ARCHITECTURE 12, ROADMAP 7.9).
+read-heavy:          {BAL: 60, DEP: 10, WC: 10, SP: 10, AMG: 10, TS: 0}
+
+# Maximises 2PC traffic: 75% two-account operations. For graph 1 and the resharding payoff.
+cross-heavy:         {BAL: 5,  DEP: 10, WC: 10, SP: 45, AMG: 30, TS: 0}
+
+# Arity-1 operations only. THE CONTROL GROUP: no 2PC can occur, so this is the system's
+# ceiling, and every other profile's throughput is read as a fraction of it.
+single-shard-only:   {BAL: 20, DEP: 40, WC: 40, SP: 0,  AMG: 0,  TS: 0}

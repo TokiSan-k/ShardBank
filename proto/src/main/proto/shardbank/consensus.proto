@@ -1,0 +1,64 @@
+syntax = "proto3";
+package shardbank;
+option java_multiple_files = true;
+option java_package = "io.shardbank.proto";
+option java_outer_classname = "ConsensusProto";
+
+import "shardbank/common.proto";
+
+message Prepare {
+  Ballot ballot = 1;
+  // ROADMAP 2.8: voters send what they accepted from this seq up. 0 is what a sender
+  // that predates the field leaves unset, and means the whole log, as before.
+  uint64 from_seq = 2;
+}
+
+message Promise {
+  Ballot ballot = 1;
+  repeated LogEntry accepted_logs = 2;
+  int64 last_checkpoint_seq = 3;
+}
+
+message NewView {
+  Ballot ballot = 1;
+  repeated LogEntry accepted_logs = 2;
+}
+
+message Accept {
+  Ballot   ballot = 1;
+  int64    seq    = 2;
+  Phase    phase  = 3;
+  LogValue value  = 4;
+}
+
+message Accepted {
+  Ballot ballot = 1;
+  int64 seq = 2;
+  Phase phase = 3;
+}
+
+message Commit {
+  Ballot ballot = 1;
+  int64 seq = 2;
+  Phase phase = 3;
+}
+
+message CatchUpReq {
+  int64 from_seq = 1;
+  int64 to_seq = 2;
+}
+
+message CatchUpResp {
+  repeated LogEntry accepted_logs = 1;
+}
+
+message Heartbeat {
+  Ballot ballot = 1;
+  int64 commit_seq_index = 2;
+  int64 sent_at_nanos = 3;
+}
+
+message HeartbeatAck {
+  Ballot ballot = 1;
+  int64 echoed_sent_at_nanos = 2;
+}

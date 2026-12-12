@@ -1,0 +1,69 @@
+# M3 onwards: three clusters, f=1, nine nodes - the default system (ARCHITECTURE 4).
+# ARCHITECTURE section 4 (topology) and section 20 (this file format).
+#
+# The same code as cluster-1x5.yaml with different numbers - that is the whole point of
+# rule R3. Do not special-case C=1 anywhere.
+
+system:
+  f: 1
+  clusters: 3
+  nodesPerCluster: 3            # must equal 2f+1, asserted at load
+  accounts: 9000
+  # The `demo` profile from section 4: small numbers make insufficient-funds and overdraft
+  # paths trigger immediately, which is what you want when eyeballing a five-line test case.
+  # Switch to bench (100000/100000) before measuring anything, or you publish a graph of
+  # your initial conditions.
+  initialSavings: 10
+  initialChecking: 10
+  penalty: 1
+  # ROADMAP 7.2: TRANSACT_SAVINGS(n, v), the canonical sixth operation - S(n) += v, refused
+  # below zero. Off here: these configs run the five requested operations. Turn it on for
+  # any benchmark longer than a couple of minutes, or savings only ever drains (ARCH 7.2).
+  enableTransactSavings: false
+
+timeouts:
+  heartbeatMs: 250              # leader -> followers. At most leaderSuspicionMs / 2 (asserted
+                                # at load), so one lost heartbeat never starts an election.
+  leaderSuspicionMs: 1000
+  prepareBackoffMs: 150
+  clientRequestMs: 5000
+  twoPcPrepareMs: 2000
+  leaseDurationMs: 500
+  clockDriftPpm: 200
+
+storage:
+  engine: sqlite                # memory -> MemoryStorage; sqlite -> JpaStorage (15.2).
+                                # memory until the Flyway migrations exist, because
+                                # hbm2ddl.auto=validate refuses to open an unmigrated file.
+  dir: ./data
+  synchronous: NORMAL
+  groupCommitMaxBatch: 64
+  groupCommitMaxDelayMicros: 500
+
+consensus:
+  maxInFlightAccepts: 256
+  batchMaxRequests: 32
+  checkpointEveryN: 100
+  twoPcPrepareOrder: parallel   # or serial: TPC_PREPARE only after c1's own 'P' has executed.
+                                # Same results, one consensus round slower (ARCHITECTURE 11.5).
+
+nodes:
+  - {id: n1, cluster: c1, host: 127.0.0.1, port: 9001, admin: 9101}
+  - {id: n2, cluster: c1, host: 127.0.0.1, port: 9002, admin: 9102}
+  - {id: n3, cluster: c1, host: 127.0.0.1, port: 9003, admin: 9103}
+  - {id: n4, cluster: c2, host: 127.0.0.1, port: 9004, admin: 9104}
+  - {id: n5, cluster: c2, host: 127.0.0.1, port: 9005, admin: 9105}
+  - {id: n6, cluster: c2, host: 127.0.0.1, port: 9006, admin: 9106}
+  - {id: n7, cluster: c3, host: 127.0.0.1, port: 9007, admin: 9107}
+  - {id: n8, cluster: c3, host: 127.0.0.1, port: 9008, admin: 9108}
+  - {id: n9, cluster: c3, host: 127.0.0.1, port: 9009, admin: 9109}
+
+# Contiguous ranges (ARCHITECTURE 4): routing is trivial and resharding is observable.
+# Every account 1..accounts must have exactly one owner; ShardMap refuses to start otherwise.
+shardMap:
+  epoch: 1
+  ranges:
+    - {lo: 1,    hi: 3000, cluster: c1}
+    - {lo: 3001, hi: 6000, cluster: c2}
+    - {lo: 6001, hi: 9000, cluster: c3}
+  overrides: {}

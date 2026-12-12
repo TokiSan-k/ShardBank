@@ -1,0 +1,28 @@
+# 03 - failures (F/R, "act disconnected"), against config/cluster-3x3.yaml.
+# Each cluster is three nodes, so it survives one failure (f = 1) and stops at two.
+# Which node leads c1 is up to the election - PrintNodes shows it.
+# Uses accounts 20 and 3020 only.
+set,command,liveNodes
+1,PrintNodes,[n1, n2, n3, n4, n5, n6, n7, n8, n9]
+ ,DEP(20, 1)                 # C=11
+2,DEP(20, 1),[n2, n3, n4, n5, n6, n7, n8, n9]
+                             # n1 is cut off: c1 still has two of three. C=12, maybe after
+                             # an election if n1 was leading - the client retries through it
+ ,PrintBalance 20            # n1 is behind at C=11 (it shows its own stale state); n2, n3 C=12
+3,DEP(20, 1),[n3, n4, n5, n6, n7, n8, n9]
+                             # n1 and n2 cut off: c1 has no quorum. NO REPLY after 5 s
+ ,DEP(3020, 1)               # c2 is untouched: COMMITTED
+ ,PrintNodes                 # n3 may still call itself leader: nothing tells a cut-off leader
+                             # it lost its quorum - the stale-leader problem M6's leases fix
+4,PrintNodes                 # blank liveNodes: everyone is back. n1 and n2 campaigned while
+                             # cut off, so an election is coming
+ ,DEP(20, 1)                 # ABORTED_CONTENDED while n3 still leads: set 3's deposit is in
+                             # flight there and holds account 20's lock (no-wait, ARCHITECTURE
+                             # 10.1). COMMITTED if a new leader has already taken over
+5,PrintNodes                 # with pauses, wait a few seconds before this set: one c1 leader
+ ,DEP(20, 1)                 # COMMITTED
+ ,PrintBalance 20            # the same on n1, n2, n3. Set 3's deposit counts only if n3 was in
+                             # the new leader's quorum - a request the client gave up on may
+                             # still execute (RequestFailedException says so). Seen in a test
+                             # run: n2 won with n1's promise alone, and set 3's deposit was lost
+ ,PrintLog n1                # the whole story: whose ballot each row was accepted under

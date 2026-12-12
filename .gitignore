@@ -1,0 +1,83 @@
+### Maven build output ###
+target/
+!.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+# written by maven-shade-plugin (bench)
+dependency-reduced-pom.xml
+pom.xml.tag
+pom.xml.releaseBackup
+pom.xml.versionsBackup
+pom.xml.next
+release.properties
+buildNumber.properties
+.kotlin
+
+### Java ###
+*.class
+hs_err_pid*.log
+replay_pid*.log
+
+### IntelliJ IDEA ###
+.idea/
+*.iws
+*.iml
+*.ipr
+out/
+
+### Eclipse ###
+.apt_generated
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+
+### NetBeans ###
+/nbproject/private/
+/nbbuild/
+/dist/
+/nbdist/
+/.nb-gradle/
+build/
+!**/src/main/**/build/
+!**/src/test/**/build/
+
+### VS Code ###
+.vscode/
+
+### Python (scripts/plot.py) ###
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+### OS files ###
+.DS_Store
+Thumbs.db
+desktop.ini
+ehthumbs.db
+$RECYCLE.BIN/
+
+### ShardBank runtime (scripts/run-cluster.ps1, crash-test.ps1) ###
+data/
+data-bench/
+logs/
+*.log
+# SQLite node stores and their WAL/shared-memory files
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+
+### Benchmark output (regenerate with the bench driver) ###
+results/
+
+### Course handouts (not ours to redistribute) ###
+CSE535*.pdf
+
+### Secrets / local overrides ###
+.env
+.env.*
+*.local.yaml

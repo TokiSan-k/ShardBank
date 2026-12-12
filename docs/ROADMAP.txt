@@ -1,0 +1,1534 @@
+================================================================================
+SHARDBANK - BUILD ROADMAP
+================================================================================
+Read alongside ARCHITECTURE.txt. That file says WHAT and WHY; this one says
+IN WHAT ORDER and HOW DO I KNOW IT WORKS.
+
+Workload: SmallBank. Two balances per account (savings, checking) and five
+operations - BALANCE, DEPOSIT_CHECKING, WRITE_CHECK (arity 1) and SEND_PAYMENT,
+AMALGAMATE (arity 2), plus an optional sixth, TRANSACT_SAVINGS. ARCHITECTURE
+section 7 is the spec; read 7.1, 7.2 and 7.7 before starting M0.
+
+Rules that matter more than the schedule:
+  R1. Build the simulated transport in M0, not at the end. If deterministic
+      testing is bolted on late, it never happens.
+  R2. Do M1 with a HARDCODED leader. When you write election in M2 you are
+      then debugging one mechanism instead of two at once. This is the single
+      highest-leverage sequencing decision in the whole plan.
+  R3. Topology is C clusters x (2f+1) nodes from day one. M1/M2 just run
+      C=1, f=2. Sharding is a config change, not a rewrite.
+  R4. Every milestone ends with tests that stay green forever. A milestone
+      that "works when I run it by hand" is not finished.
+  R5. Write the README section for a milestone when you finish it, not at the
+      end. You will not remember why you chose things.
+  R6. NEW - the operation model (ARCHITECTURE 7.4) is defined in M0 and every
+      later milestone extends it by adding operations, never by changing its
+      shape. Concretely: ResolvedTxn is what gets replicated from M1 onwards,
+      even in M1 where there is only one cluster and nothing to resolve
+      against. Introducing the deltas layer later means rewriting the
+      execution engine, the log schema, and every test that asserts on log
+      contents, at the exact moment you are also debugging 2PC.
+  R7. NEW - implement operations in ARITY ORDER, not in the order they appear
+      in the paper. All three arity-1 operations first (they need no routing,
+      no 2PC, no locks that span clusters), then the arity-2 ones. SmallBank
+      is unusually kind here: it lets you have a genuine, mixed, measurable
+      workload running at M1 with none of the distributed machinery built yet,
+      which means every later milestone is measured against a real baseline
+      instead of against a microbenchmark you throw away.
+  R8. NEW - persistence is Hibernate/JPA, and it lives ENTIRELY behind the
+      StorageEngine SPI. No @Entity, no EntityManager and no JPA annotation
+      ever appears in core/, consensus/, txn/ or replica/. The SPI speaks
+      core/ types only - LogValue, LogEntry, ResolvedTxn, AccountDelta,
+      Ballot, TxnId (ARCHITECTURE 7.3c).
+      This is not style. It is the reason an ORM is affordable in a project
+      whose headline feature is deterministic simulation: the simulator runs
+      MemoryStorage, so the thousands of seeded runs in CI never touch a
+      persistence context and never depend on flush ordering. Let a managed
+      entity escape into consensus/ and you have coupled Paxos safety to
+      Hibernate's session lifecycle, which is a sentence that should be enough
+      on its own. Guard it with a CI check at M0, not with discipline.
+
+SMALLBANK SEQUENCING AT A GLANCE
+  M1  BALANCE, DEPOSIT_CHECKING, WRITE_CHECK   (arity 1 - the whole workload
+                                                except the interesting half)
+  M3  + SEND_PAYMENT, AMALGAMATE, co-located only (arity 2, single-shard path)
+  M4  + SEND_PAYMENT, AMALGAMATE, cross-shard    (arity 2, 2PC path)
+  M7  + TRANSACT_SAVINGS behind its flag, mix profiles, hotspot selection
+
+Effort estimates assume you already understand the concept; add reading time.
+
+================================================================================
+M0 - SCAFFOLDING AND THE SIMULATOR SKELETON        (est. 3-5 days)
+================================================================================
+Goal: nine processes start, talk, and store; and a simulator can drive the same
+code with a virtual clock.
+
+Tasks
+  0.1  Maven multi-module project, Java 21. Modules per ARCHITECTURE section 5.
+       Start with: proto, core, transport, storage, consensus, replica, driver.
+       Add the rest as you reach them.
+  0.2  core/: Config loader (YAML), Topology (clusters, nodes, quorum size),
+       NodeId/ClusterId, Ballot (comparable), Clock SPI (SystemClock,
+       VirtualClock).
+  0.2b core/: THE SMALLBANK OPERATION MODEL (ARCHITECTURE 7.4). Sealed
+       Operation interface with all six records, AccountDelta (including the
+       `absolute` flag), ResolvedTxn, TxnType enum, arity() and accounts().
+       Plus the identity types: TxnId as a packed long (7.4), ClientRef with
+       an int client id, and LogValue (7.3c).
+       Pure data, no execution logic yet. Half a day, and it is the type that
+       every other module is going to be written against - define it before
+       anything depends on it, not after.
+       Also: the config records gain initialSavings/initialChecking, penalty,
+       enableTransactSavings, mix and lockGranularity. Note that the existing
+       Config.SystemConfig record has a single `initialBalance` field today;
+       that is the one already-written piece of code this change touches.
+  0.3  proto/: messages from ARCHITECTURE section 8. The Operation oneof and
+       the AccountDelta/ResolvedTxn messages are the parts worth getting right
+       now, because the log schema stores them as encoded blobs and changing
+       them later means a schema migration. The consensus messages you will
+       still be adding fields to at M4; that is fine.
+       Mirror core/ exactly: txn_id is fixed64 and client_id is int32
+       everywhere; add a LogValue message (resolved, origin, client) that
+       Accept and LogEntry carry; and keep client fields OUT of the proto
+       ResolvedTxn, because the core ResolvedTxn has none and the codec must
+       round-trip (ARCHITECTURE section 8).
+  0.4  transport/: Transport SPI with send(to, msg) and a receive callback.
+       GrpcTransport (unary calls, async stubs) + SimTransport (in-memory,
+       seeded delay/drop/reorder/partition).
+  0.5  storage/: the StorageEngine SPI ITSELF, defined in terms of core/ types
+       only - LogValue, LogEntry, Ballot, seq. The method list and its
+       contracts are ARCHITECTURE 7.3c; put the contracts on the interface as
+       javadoc, because they are the spec the conformance test checks.
+       No JPA type appears in a
+       signature. Write this interface before either implementation; it is the
+       boundary that lets Hibernate exist in this project without the
+       determinism story collapsing (ARCHITECTURE section 6, and the
+       ENTITIES DO NOT LEAVE THIS MODULE rule in section 5).
+       Then MemoryStorage, which implements it with plain collections and no
+       Hibernate at all. Do this one FIRST: it is what the simulator runs, it
+       is what M1's tests run against, and having it working means that when
+       JpaStorage misbehaves you have a reference implementation to diff
+       against instead of a hypothesis.
+  0.5b storage/: the SQL schema as Flyway migrations
+       (db/migration/V1__initial_schema.sql), copied from ARCHITECTURE 7.3
+       INCLUDING the two FOREIGN KEY declarations. Flyway owns the DDL;
+       Hibernate is set to hbm2ddl.auto=validate and is never allowed to create
+       or alter a table. One database file per node.
+       Note the SmallBank shape: accounts has TWO balance columns, paxos_log
+       stores op_payload + resolved blobs rather than a transfer triple, and
+       there is a fee_ledger table and a paxos_log_keys side table. (There is
+       no undo_log: M4 applies cross-shard deltas at commit - ARCHITECTURE 11.2.)
+       Every id column is INTEGER: txn_id holds the packed TxnId, client_id
+       and cluster_id are ints. The phase column holds Phase.code().
+  0.5c storage/: the @Entity classes from ARCHITECTURE 7.3b. Eight entities,
+       four of them with an @EmbeddedId. The ONLY association in the whole
+       mapping is PaxosLogEntry @OneToMany PaxosLogKey with cascade=ALL and
+       orphanRemoval=true - read the WHAT NOT TO MAP list in 7.3b before you
+       add a second one, because every association you add here is one the
+       execution engine can accidentally lazy-load later.
+       Make them package-private in io.shardbank.storage.jpa, with JpaStorage
+       the only public class there. The session entity is
+       ClientSessionEntity, because core/ already has a ClientSession record.
+       Phase maps through an AttributeConverter, EntryStatus as
+       EnumType.STRING (ARCHITECTURE 7.3b, TYPES AT THE ENTITY BOUNDARY).
+  0.5d storage/: JpaStorage + persistence configuration from ARCHITECTURE 15.2.
+       Community SQLite dialect (pin the version), the 15.1 pragmas applied via
+       connectionInitSql on EVERY connection in both pools, one long-lived
+       writer EntityManager, second-level cache off, FlushModeType.COMMIT.
+       Do NOT build group commit yet - that is M9 task 9.2 - but put
+       batchSize/order_inserts in the config now so that turning it on later is
+       a config change rather than a rewrite of the write path.
+       Seed accounts from initialSavings/initialChecking at first startup.
+       persist(), never merge(): every id in this schema is assigned, so
+       merge() means a SELECT-before-INSERT on every log append.
+       accept() is still an upsert (ARCHITECTURE 7.3b, RE-ACCEPT): find() by
+       (seq, phase), then persist() a new slot or overwrite an uncommitted one.
+       promisedBallot() is read from node_state once at open and cached;
+       promise() replaces the cached value only after its transaction commits.
+  0.6  replica/: node process that loads config, opens storage, starts gRPC,
+       exposes /health and a Ping RPC.
+  0.7  sim/: single-threaded scheduler - priority queue of (virtualTime, event),
+       seeded RNG, runs N node cores in one thread. Nothing to drive yet; prove
+       it by simulating a ping-pong between two fake cores.
+  0.8  scripts: run-cluster.ps1 / run-cluster.sh to launch 5 or 9 nodes locally.
+       DONE 2026-10-05 for Windows: scripts/run-cluster.ps1 with start, stop,
+       restart, status, logs and reset, each optionally for one node
+       (-Node 3), and -Config for the 1x5 file. It finds running nodes by
+       command line, not by pid file. run-cluster.sh is not written yet.
+
+Exit criteria
+  - `mvn test` passes; `./run-cluster.sh config/cluster-1x5.yaml` brings up 5
+    processes that ping each other.
+  - A sim test runs 10,000 virtual seconds of ping-pong in under a second and
+    produces byte-identical output for the same seed on two runs.
+  - Round-trip test: every Operation record encodes to protobuf and back
+    unchanged, including the six-way oneof. Boring, five minutes, and it will
+    save you from debugging a "Paxos bug" at M4 that is actually a codec bug.
+    Same for LogValue, and for TxnId at the bit-field limits (node 255, round
+    2^23-1, counter 2^32-1), with overflow asserted to throw rather than wrap.
+  - CONFORMANCE TEST: one test class, parameterised over both StorageEngine
+    implementations, asserting identical observable behaviour from
+    MemoryStorage and JpaStorage. This is the test that makes the SPI real
+    rather than aspirational, and it is the cheapest possible insurance against
+    the two implementations drifting while you are busy with consensus.
+    At minimum it pins the contracts in ARCHITECTURE 7.3c: markCommitted with
+    a mismatched ballot returns false; re-accepting an uncommitted entry under
+    a higher ballot replaces its value; execute twice applies once; a fresh
+    store reports Ballot.NONE; promise never moves backwards. Plus one
+    JpaStorage-only check: a node_state holding only one of the two ballot
+    keys refuses to open.
+    DONE 2026-10-06, as M5's step 0: storage/src/test StorageConformanceTest,
+    14 scenarios over TwinStorage, which runs every SPI call on MemoryStorage
+    (the reference) and on JpaStorage over a real SQLite file and fails at
+    the first call they answer differently; most scenarios end by reopening
+    the file and comparing everything again. The node_state check became
+    "a missing node_state row refuses to open" with the single-row schema.
+    It found one divergence, the open session-timestamp regression: an
+    older request's row executing after a newer one's - a client that gave
+    up on a cross-shard request and moved on - threw in both engines, and
+    MemoryStorage threw after it had already applied the balances. Either
+    way the row could never execute, so the cluster's execution stopped
+    there. Fixed in both: the row applies, the session stays with the newer
+    request (StorageEngine.execute javadoc). A planted markCommitted that
+    ignores the ballot fails it at that exact call.
+  - Hibernate starts with hbm2ddl.auto=validate against the Flyway-created
+    schema. A deliberately mismatched entity (rename a column in one @Column)
+    must FAIL startup - assert that, so you know validation is actually on and
+    not silently disabled.
+  - Appending one PaxosLogEntry with two keys writes both tables, and deleting
+    the entry removes both. One persist, one remove - the cascade works.
+  - No JPA type appears in any signature of the StorageEngine interface. Worth
+    a five-line ArchUnit rule or a grep in CI; it is the rule most likely to
+    erode quietly under deadline pressure at M4.
+
+Concepts to ask me about when you get here: gRPC async stubs vs blocking,
+protobuf schema evolution, why the Clock is an interface, why the ORM is
+allowed to exist only behind an SPI.
+
+================================================================================
+M1 - MULTI-PAXOS NORMAL PATH, FIXED LEADER        (est. 5-8 days)
+================================================================================
+Config: C=1, f=2 (5 nodes). n1 is leader by configuration. No elections.
+Operations: the three ARITY-1 ones - BALANCE, DEPOSIT_CHECKING, WRITE_CHECK.
+No routing, no locks that matter, no 2PC. This is a complete, runnable,
+measurable SmallBank subset, which is a much better M1 than the old single
+TRANSFER was.
+
+Tasks
+  1.1  consensus/: PaxosCore as a pure state machine (ARCHITECTURE section 6).
+       Handles ClientRequest, Accept, Accepted, Commit. Returns actions.
+       It carries ResolvedTxn, and it does not know what a SmallBank operation
+       is - that separation is the point of R6.
+  1.2  Leader path: validate, RESOLVE the operation into a ResolvedTxn
+       (ARCHITECTURE 10.2), assign seq, persist, broadcast ACCEPT, count
+       ACCEPTED, broadcast COMMIT, execute in seq order, reply.
+  1.3  Backup path: ballot check, persist, ACCEPTED, execute on COMMIT in
+       seq order. Backups APPLY DELTAS. They never re-run resolution. Write a
+       test that asserts this by giving a backup a ResolvedTxn whose deltas
+       deliberately disagree with what resolution would produce, and checking
+       the backup applies what it was told - that is the behaviour AMALGAMATE
+       will depend on at M4.
+  1.4  Execution engine: the resolution table in ARCHITECTURE 10.2, for the
+       three arity-1 operations. Apply deltas plus feeDelta in ONE SQLite
+       transaction. NOOP does nothing.
+       WRITE_CHECK is the fiddly one: get the overdraft boundary right
+       (S + C < V takes the penalty, S + C == V does not) and unit-test both
+       sides of it directly. It is the only arithmetic in this project that no
+       invariant will catch if you get it wrong.
+  1.5  Exactly-once: client_sessions table, timestamp dedupe, reply cache.
+       BALANCE bypasses this entirely - it is read-only, so it consumes no
+       client timestamp, occupies no log slot, and needs no reply cache.
+  1.6  BALANCE served by the leader from local state. No lease yet, no
+       consistency levels yet - that is M6. You need a read path now because
+       without one you cannot check your own execution engine, and because
+       BALANCE is a fifth of the workload (ARCHITECTURE 12.0).
+  1.7  client/: send to leader, timeout, retry by broadcasting; non-leaders
+       forward to the leader.
+       DONE 2026-10-05, after M4. ClientService.Submit (client.proto) on every
+       node's data port. A follower forwards to its leader and holds the call;
+       the leader relays the reply back (Node's ClientGateway). A forwarded
+       request is never forwarded twice, and a reply nobody waits for is
+       dropped: the retry gets the reply cache. client/ShardBankClient routes,
+       learns leaders from replies, retries with the SAME timestamp, and
+       follows WRONG_SHARD. Timestamps start from the wall clock, so a
+       restarted driver is not mistaken for old duplicates.
+  1.8  driver/: CSV harness with the BAL/DEP/WC command shapes
+       (ARCHITECTURE section 21) + PrintDB, PrintLog, PrintStatus,
+       PrintBalance showing S, C and the sum.
+       DONE 2026-10-05, after M4, with all six command shapes plus F/R and
+       PrintNodes. The Print* commands read plain-text admin endpoints
+       (/print/db, /print/log, /print/status, /print/balance), and F/R are
+       POST /fail and /recover ("act disconnected"). Scenarios are in
+       driver/scenarios/. NOT done: Flush between sets (restart the cluster
+       instead), PrintView (2.6), PrintLocks (3.6), Performance.
+  1.9  Tests: unit tests on the core (feed events, assert actions) + a sim test
+       that runs 1000 operations with message drops and asserts invariants
+       I1 (with the fee term), I2, I3, I6 (restated form), I7, I10, I11.
+
+Exit criteria
+  - 1000 operations commit across 5 nodes; all 5 databases identical, both
+    balance columns and the fee ledger; conservation of money holds as an
+    EQUALITY including fees.
+  - A BALANCE read returns the same value as PrintBalance's sum on every node.
+  - WRITE_CHECK boundary tests pass on both sides of S + C == V.
+  - Killing any 2 of 5 backups does not stop progress; killing 3 stops it
+    cleanly with no corruption.
+
+Concepts: state machine replication, why execution must be in-order while
+acceptance need not be, pipelining, idempotence, why replicas apply deltas
+rather than re-executing.
+
+================================================================================
+M2 - LEADER ELECTION, NEW-VIEW, NO-OP FILL, CATCH-UP  (est. 5-8 days)
+================================================================================
+Still C=1, f=2, arity-1 operations only. This is the hardest milestone. Take it
+slowly.
+
+Tasks
+  2.1  Suspicion timer + randomized backoff + "saw a PREPARE recently" rule.
+  2.2  PREPARE / PROMISE with AcceptLog. Persist max promised ballot BEFORE
+       replying.
+  2.3  NEW_VIEW construction: merge promise logs, highest ballot wins per seq,
+       fill gaps with no-ops. (ARCHITECTURE section 9.4 - re-read it here.)
+  2.4  Backups accept NEW_VIEW entries and re-ACCEPT them; leader commits and
+       executes, skipping anything already executed.
+  2.5  Catch-up: CATCHUP_REQ/RESP when a node sees a seq beyond its hole.
+  2.6  PrintView.
+  2.7  Sim tests: kill the leader at each protocol point (before ACCEPT, after
+       ACCEPT before quorum, after quorum before COMMIT, after COMMIT before
+       reply), duelling proposers, node recovers with a stale log.
+       Nothing here is SmallBank-specific - election and view change operate on
+       ResolvedTxn entries and never look inside them. If you find yourself
+       needing to know an entry's operation type in this milestone, something
+       has leaked across the layer boundary; go and fix that instead.
+  2.8  BOUNDED ELECTION COST (added 2026-12-06, FOUND BY BENCH RUN 4, 7.4).
+       DONE. PREPARE carries fromSeq, the candidate's first unfinished seq:
+       the lowest executed 'P' still awaiting its outcome, or lastApplied+1.
+       Voters send what they accepted from there up, the merge ignores
+       anything below it, and gap filling starts there. A NEW_VIEW is now
+       the unfinished tail, not the whole log (ARCHITECTURE 9.3, 9.4).
+       Not lastApplied+1: an outcome row sits at its 'P''s seq, behind the
+       cursor, and a chosen 'C' held only by the voters would be lost.
+       Tests: PaxosCoreElectionCostTest (that trap included), and a codec
+       test that an unset from_seq means the whole log. Planted-bug check:
+       each of the 4 rules alone is caught; fromSeq = lastApplied+1 also
+       fails 8 txn tests, ChaosSimTest among them.
+       Not measured yet: rerun 7.4's run 4 and compare the ballot rounds.
+
+Exit criteria
+  - Randomized sim: 200 runs, each killing and recovering random nodes at
+    random virtual times, all invariants hold in every run.
+  - A transaction that was accepted by only one node before the leader died
+    either commits everywhere or nowhere - never diverges.
+
+Concepts: ballots vs sequence numbers, why the highest ballot wins in the
+merge, why no-ops are necessary, safety vs liveness.
+
+================================================================================
+M3 - SHARDING: 3 CLUSTERS, ROUTING, LOCKS          (est. 5-7 days)
+================================================================================
+Config flips to C=3, f=1 (9 nodes). Single-shard operations only - but that
+now includes SEND_PAYMENT and AMALGAMATE when both their accounts happen to
+land in the same cluster, which is the case that matters most later.
+
+Tasks
+  3.1  shard/: ShardMap with epoch, ranges, overrides; Router.
+  3.2  Router takes an OPERATION, not a key (ARCHITECTURE section 13). Compute
+       the set of owning clusters over op.accounts(); one cluster means the
+       single-shard path, two means cross-shard. Client routes; leader
+       re-checks and answers WRONG_SHARD with ALL keys it could not serve.
+       (Build this now even though nothing moves yet.)
+  3.3  Lock manager: takes a LOCK PLAN derived from the operation
+       (ARCHITECTURE 7.5), not a fixed pair. No-wait acquire, ascending
+       account id, release at execution. Reject SEND_PAYMENT(N, N) and
+       AMALGAMATE(N, N) with INVALID_ARGUMENT before locking.
+  3.4  Per-cluster sequence numbers and logs; three independent Paxos groups
+       in one process tree.
+  3.5  Implement SEND_PAYMENT and AMALGAMATE on the SINGLE-SHARD path only -
+       both accounts in the same cluster. Resolution logic from ARCHITECTURE
+       10.2, including AMALGAMATE's absolute-zero deltas. Reject the
+       cross-shard case with a clear "not implemented yet" (M4).
+       This is the milestone where AMALGAMATE's read-then-write first exists,
+       and doing it inside one cluster first - where the exclusive lock plus
+       in-order execution make it trivially safe - is the same
+       one-mechanism-at-a-time discipline as R2. At M4 you then only debug the
+       distributed part.
+  3.6  PrintBalance / PrintLocks (PrintLocks must show the operation type
+       holding each lock; with five operation types "account 47 is locked" is
+       no longer enough information to debug anything).
+  3.7  Tests: concurrent independent operations in different clusters make
+       progress in parallel; concurrent operations on the same key produce
+       exactly one commit and one contention-abort; a co-located AMALGAMATE
+       moves exactly S+C and leaves the source at (0, 0); an AMALGAMATE of an
+       already-empty account commits and moves zero.
+
+Exit criteria
+  - Three clusters process disjoint workloads simultaneously; aggregate
+    throughput is visibly higher than one cluster alone.
+  - Routing a key to the wrong cluster produces WRONG_SHARD and a successful
+    client retry, not an error to the caller. An arity-2 operation misrouted
+    on its SECOND account recovers in one retry, not two.
+  - Invariant I9 (arity discipline) holds: no 'P'/'C'/'A' entries exist yet at
+    all, because nothing is cross-shard.
+
+Concepts: replication vs partitioning, placement metadata, stale routing,
+two-phase locking, no-wait deadlock avoidance, why lock granularity is
+per-account and not per-field.
+
+================================================================================
+M4 - CROSS-SHARD 2PC OVER PAXOS                    (est. 8-12 days)
+================================================================================
+The centerpiece. Re-read ARCHITECTURE section 11 immediately before starting -
+especially 11.5, which is the part that did not exist before SmallBank.
+
+Only SEND_PAYMENT and AMALGAMATE reach this milestone. Do SEND_PAYMENT FIRST
+and completely, then AMALGAMATE. SEND_PAYMENT is the straightforward one: its
+amount is a client constant, so it is 2PC exactly as the textbook describes it.
+AMALGAMATE adds read-resolution on top of a 2PC you have already made work.
+Doing them together means debugging two unfamiliar mechanisms at once, which is
+the mistake R2 exists to prevent.
+
+Tasks
+  4.1  txn/: TwoPcCoordinator and TwoPcParticipant as pure state machines.
+  4.2  Phase tags on log entries ('N','P','C','A'); two rows per cross-shard
+       txn at the same seq. Populate paxos_log_keys alongside.
+  4.3  Coordinator selection: the owner of N1 always coordinates
+       (ARCHITECTURE 11.0). Assert it - a router that picks the other one
+       produces a system that works until AMALGAMATE, then fails obscurely.
+  4.4  SEND_PAYMENT cross-shard, end to end: resolve on the coordinator (the
+       C(N1) < V check happens here and aborts before anything crosses the
+       network), apply-at-commit (ARCHITECTURE 11.2 - the 'P' holds the
+       deltas, the 'C' applies them, an 'A' applies nothing), PREPARED ->
+       Paxos 'C' -> TPC_COMMIT -> ACK -> release. Retry TPC_COMMIT until ACK;
+       a participant that already finished answers from its log.
+       DONE 2026-10-04, in five steps: storage executes per phase; the
+       execution cursor runs N/P in seq order, outcomes once their 'P' has
+       run, and stops a backup at an entry on a 'P''s accounts until that
+       outcome; the listener routes P/C/A rows to the 2PC halves; TxnCore
+       starts 2PC after the duplicate check; the TPC_COMMIT retry tick.
+  4.5  Abort paths: participant lock conflict, insufficient funds (coordinator
+       side only - see ARCHITECTURE 11.4), coordinator timeout, no consensus.
+       The DECIDING side replicates 'A' before acting; the participant's NO
+       is deliberately not replicated (11.4 says why).
+       DONE 2026-10-04: vote timeout (twoPCPrepareMs, counted on the
+       coordinator's one TPC_TICK), TPC_ABORT re-sent until ACK after a
+       timeout, presumed abort on the participant.
+  4.6  Abort applies nothing (apply-at-commit, ARCHITECTURE 11.2), so there is
+       no undo executor to build. What remains of the task: prove it - assert
+       I1 after aborts, not just after commits, and check that N1 still holds
+       both balances after an aborted cross-shard AMALGAMATE (with 4.7).
+       The old trap - restoring only checking on a zeroed source account -
+       cannot happen, because nothing is ever applied before the outcome.
+       DONE 2026-10-04: SEND_PAYMENT in ShardedSimTest
+       contendedCrossShardPaymentsConserveMoney, AMALGAMATE in
+       abortedAmalgamateLeavesBothBalances (with 4.7).
+       ORDER: 4.8 is done before 4.7, so that 4.7's crash test - the
+       read-resolution window - has the status query it needs on day one.
+  4.7  AMALGAMATE cross-shard: read-resolution (ARCHITECTURE 11.5). Freeze
+       M = S(N1) + C(N1) under the exclusive lock, ship resolved deltas in
+       TPC_PREPARE, absolute-zero deltas for N1, participant never recomputes.
+       Run the prepare message and the local 'P' round in parallel, and write
+       down in the code comment the argument for why that is safe.
+       Build the SERIAL variant too, behind a config flag. It is ten lines, it
+       is the obviously-correct baseline to differential-test the parallel path
+       against, and the latency difference between the two is a real number for
+       the README.
+       DONE 2026-10-04. The resolve-and-ship half already existed from 4.1-4.3;
+       4.7 opened cross-shard AMALGAMATE in TxnCore (CROSS_SHARD_UNSUPPORTED is
+       gone), wrote the parallel-safety argument into TwoPcCoordinator.begin,
+       and added consensus.twoPcPrepareOrder: parallel | serial. Tests: cross-
+       shard AMALGAMATEs on every replica; an aborted one keeps both of N1's
+       balances; 11.5's crash in the read-resolution window; a backup that
+       missed the 'C' still applies it before a later deposit on N1; and the
+       serial/parallel differential. README number (sim time, 1-10 ms per
+       message, mean of 501 commits): parallel 36.6 ms, serial 46.4 ms -
+       measured with the reply at c1's 'C'. Since 4.10's fix the reply waits
+       for c2's ACK: parallel 56.0 ms, serial 66.0 ms. Same 10 ms gap.
+       STILL OPEN, not decided: an overdrawn N1 makes M negative, and
+       AMALGAMATE then moves the debt into C(N2) - across clusters now. That
+       breaks I6(c) as ARCHITECTURE words it; decide before the invariant
+       checker is built.
+  4.8  Recovery: in-doubt scan on election and on restart, rebuilding the lock
+       table from paxos_log_keys; TPC_STATUS_REQ/RESP; participants never
+       decide unilaterally.
+       DONE 2026-10-04, tests green. NEW_VIEW
+       keeps one row per role per seq (9.4); the new leader hands its pending
+       rows to TxnCore, which routes each in-doubt 'P' to the half the row
+       says is its. Coordinator: an undecided 'P' is aborted and announced, a
+       logged outcome is carried through. Participant: re-locks N2, says YES
+       again, and asks TPC_STATUS_REQ on its TPC_STATUS tick (once PREPARED
+       past twoPCPrepareMs, at once after recovery). Coordinator answers from
+       its log; "no 'P'" is ABORTED only for a txn minted under an older
+       ballot. Election and restart are one trigger here (15.4). Still owed:
+       the rebuild from paxos_log_keys instead of a scan, for JpaStorage.
+       FIXED 2026-12-05 - FOUND BY BENCH RUN 4 (7.4): the coordinator's
+       recovery proposed its 'A' at once, before the recovered 'P' was chosen.
+       Under a storm of elections that 'P' lost its seq to another
+       transaction's 'P', the 'A' survived on one node, and the merge kept it
+       because SOME 'P' was left at the seq. Every replica of c2 then held
+       one transaction's 'P' and another's 'A' at seq 2188; storage refuses
+       that pair, execution is in order, and the cluster stopped for good -
+       no money moved wrongly, but nothing ran again. Three changes:
+       - TwoPcCoordinator.recover waits for the 'P' to execute before
+         proposing the 'A' (at once if it already has), as the participant's
+         recover and begin()'s path always did. TxnCore passes `executed`.
+       - PaxosCore.proposeOutcome refuses a 'P' that is only ACCEPTED: a
+         chosen 'P' can never lose its seq, so the outcome is always its own.
+       - keepOneRowPerRole drops an outcome whose TxnId is not the surviving
+         'P''s (ARCHITECTURE 9.4), for any orphan a log already holds.
+       Tests: TwoPcRecoveryTest.electionsCannotStrandAnOutcome replays the
+       incident on three nodes through four elections (on the old code it
+       ends with exactly c2's pair: one txn's 'P', another's 'A');
+       unchosenPrepareIsAbortedOnceChosen; PaxosCoreOutcomeRowTest
+       .outcomeNeedsAChosenPrepare; PaxosCoreInDoubtTest
+       .outcomeBesideAnotherTransactionsPrepareIsDropped. InvariantChecker's
+       I2 now compares the outcome's TxnId with its 'P''s. Each change
+       reverted alone is caught. The chaos and differential sims do NOT find
+       the old bug on their own: they never produce that four-election order.
+       consensus 100 and txn 139 green.
+  4.9  Tests: every row of the failure matrix in ARCHITECTURE section 11.6,
+       driven from the simulator - INCLUDING the three new SmallBank rows.
+       Add invariants I4, I5 and I9.
+       The one to write first, because it is the highest-risk new code path in
+       the system: kill the coordinator leader in the read-resolution window
+       (after M is read and TPC_PREPARE sent, before 'P' commits) and assert
+       the transaction aborts with both accounts untouched.
+       Also: concurrent AMALGAMATE(N1,N2) and AMALGAMATE(N2,N1) across two
+       shards - the closest thing to a distributed deadlock this system can
+       produce, and the test that proves no-wait works across clusters.
+       DONE 2026-10-06. txn/src/test InvariantChecker holds 17.2 in one place:
+       checkAlways (I2 incl. one row per role per seq, I3, I4 so far, I6(a),
+       I7, I9, I11 - on every node's storage, down nodes included) and
+       checkQuiescent (adds replica agreement, I1 against the executed
+       deposits and checks in the log, I4 completeness, I5). Not checked:
+       I6(b)/(c) - waiting on the negative-M question below - I8 and I10.
+       ShardedSim gained loseMessages(p), isolate/reconnect (a partition of
+       one), quiet() and runUntilQuiet. ChaosSimTest: 30 seeds x 20 s of
+       random operations on 8 hot accounts per cluster, under random leader
+       and backup crashes, restarts, isolation and 2-5% message loss, up to
+       two nodes of a cluster out at once; checkAlways every 500 ms, then
+       heal, runUntilQuiet and checkQuiescent. 11,866 operations, 1,502
+       cross-shard commits and 326 cross-shard aborts, zero violations.
+       Planted-bug checks, each caught: recovery committing an undecided 'P'
+       (never settles), the backup cursor wait rule off (replica agreement),
+       'P' releasing its locks (I1). ShardedSimTest gained the missing 11.6
+       rows - participant leader dies before its 'P' commits / before
+       voting, coordinator dies with its 'C' chosen and TPC_COMMIT lost,
+       whole participant cluster down before / after preparing, f+1 down -
+       and crossedAmalgamatesCannotDeadlock (both abort in 13 of 20 seeds,
+       all answered within 1 s, never both committed). The WRITE_CHECK /
+       fee_ledger row is a storage-atomicity question: it moves to 5.4.
+  4.10 Differential test: for a seeded operation stream, run the whole workload
+       once with all accounts in one cluster (C=1) and once sharded (C=3), and
+       assert the final database state is IDENTICAL. Same operations, same
+       order, same answers - the only difference is how many machines were
+       involved. This single test is worth more than most of the failure-matrix
+       rows, because it checks the entire distributed path against a trivially
+       correct reference implementation, and with SmallBank you get that
+       reference for free since M1 already runs the arity-1 operations
+       single-cluster.
+       DONE 2026-10-06: ShardingDifferentialTest. ShardedSim(seed, order, 1)
+       puts all 9000 accounts on n1-n3. 100 seeds x 60 operations over 4 hot
+       accounts per third of the range (all five operations, plus a refused
+       TRANSACT_SAVINGS); every answer, every account and the summed fees
+       are identical, with 1,330 cross-shard transactions on the C=3 side.
+       Operations go one at a time, the next only once the system is quiet:
+       with requests in flight together, no-wait aborts different ones on
+       each layout and both are right. A planted AMALGAMATE that leaves
+       savings on N1 conserves money - every invariant passes - and fails
+       this test on seed 1.
+       FOUND, then FIXED 2026-10-06: the client heard COMMITTED when c1's 'C'
+       executed, before c2 had applied its half. In a probe, a BALANCE(N2)
+       sent right after that reply read the old balance in 49 of 50 seeds,
+       and a DEPOSIT on N2 got ABORTED_CONTENDED (N2 still locked), so
+       cross-shard writes were not linearizable as ARCHITECTURE 12.3 claims.
+       (The differential's quiet-between-operations rule hid it.) Now a
+       commit is answered on c2's ACK (TwoPcCoordinator.onAck, ARCHITECTURE
+       11.1 step 9); an abort still at its 'A'. A retry between the 'C' and
+       the ACK is held, not answered from the session (TxnCore.answer-
+       Duplicate). Pinned by ShardedSimTest.committedIsVisibleOnBothSides-
+       WhenTheClientHearsIt. Cost, sim mean of 501 commits: parallel
+       36.6 -> 56.0 ms, serial 46.4 -> 66.0 ms. Left open, ARCHITECTURE 22
+       item 17: a coordinator leader change between the 'C' and the ACK
+       loses the owed answer, and the retry is answered from the session.
+
+Exit criteria
+  - Kill the coordinator leader between PREPARE and COMMIT in a sim run; the
+    system resolves the transaction, releases all locks, and money is conserved.
+  - 10,000 mixed single-shard/cross-shard operations with random failures: zero
+    invariant violations.
+  - The C=1 vs C=3 differential test passes on 100 seeds.
+  - Cross-shard AMALGAMATE moves exactly S(N1)+C(N1) as measured before the
+    operation started, even when a leader election happens mid-transaction.
+
+Concepts: consensus vs atomic commitment, the blocking problem, why 3PC is not
+the answer, in-doubt transactions, undo vs redo logging (and why ShardBank
+needs only redo), presumed abort, cross-shard
+read-then-write, materialising a transaction before ordering it.
+
+================================================================================
+M5 - REAL CRASH RECOVERY                            (est. 2-3 days)
+================================================================================
+Until now "failure" has meant "act disconnected". Now make it real.
+
+Tasks
+  5.1  Restart path: run Flyway + schema validation, load node_state, replay
+       log, rebuild lock table from in-doubt 'P' entries via paxos_log_keys,
+       resolve in-doubt transactions, then serve. (ARCHITECTURE 15.4 for the
+       ordering.) Two JPA-specific things to get right here, both of which are
+       invisible until the log is large: the replay query must be PAGED with a
+       clear() between pages, and the in-doubt scan must be the single
+       fetch-joined query from ARCHITECTURE 7.3b. Assert the statement count on
+       the second one - a lazy walk gives you one SELECT per in-doubt
+       transaction and it will pass every test you write on a short log.
+       DONE 2026-10-06, mapped onto 15.4 in its "as built" notes.
+       - New SPI method StorageEngine.awaitingOutcome(): executed 'P's whose
+         outcome has not executed, as seq -> accounts. JpaStorage runs it as
+         the 7.3b fetch-join. The PaxosCore constructor uses it instead of
+         decoding the whole executed log.
+       - The 7.3b sketch was wrong. "No 'C'/'A' row at all" drops a 'P' whose
+         'C' is only ACCEPTED, or COMMITTED and not yet applied. Both status
+         checks are now in the query and in ARCHITECTURE 7.3b.
+       - PaxosCore.start() runs drainExecute after arming its timer, so rows a
+         crash caught between COMMIT and execution run at once. Before, they
+         waited for the next COMMIT or catch-up.
+       - Replay itself is the cursor's slot-at-a-time reads, each one cleared.
+         The paged query is logEntriesBetween: keyset on (seq, phase), one
+         transaction per page, LOG_PAGE_ROWS = 512. It is the one read that
+         can span the whole log (a PROMISE's acceptLog). The list it returns is
+         still whole, and only checkpoints (9.7) shorten that.
+       Tests:
+       - storage RecoveryQueryTest: one SELECT for 1 or 8 'P's in doubt; one
+         transaction per page, with a page boundary inside one seq's P/C/A.
+       - StorageConformanceTest.awaitingOutcome, run on both engines. The
+         whole conformance suite now reads with a 2-row page.
+       - consensus PaxosCoreRestartTest: a real SQLite file, reopened.
+       Planted bugs, all caught and reverted:
+       - no JOIN FETCH: 2 and 9 SELECTs;
+       - the 7.3b sketch's query: the twin diverges;
+       - no drain in start(): the cursor stays at 3.
+  5.2  A kill -9 test script: kill a node mid-2PC, restart the process, assert
+       convergence and conservation (including the fee ledger).
+       DONE 2026-10-08: scripts/crash-test.ps1, plus two things in replica/.
+       - CrashPoints: a node started with --crashpoints (run-cluster.ps1 start
+         -CrashPoints) can be armed over POST /crashpoint?name=..&nth=.. and
+         halts itself at the nth hit: Runtime.halt(137), no shutdown hook, the
+         same as kill -9. Points are before-send:<Payload>[:<phase>] and
+         before-reply, checked in Node.applyActions - after the step's writes
+         are in storage, before that message leaves. Only "before": gRPC sends
+         are asynchronous, so a kill after send() is a coin toss. A name no
+         message can match is a 400, so a typo cannot arm a point that never
+         fires.
+       - GET /check: sum, fees, a digest of every (account, S, C) plus the fee
+         ledger, lastApplied, inDoubt (awaitingOutcome) and locks (new
+         ReplicaCore.lockCount). One JSON line per node.
+       - crash-test.ps1 runs its own cluster: the 3x3 config forced to sqlite in
+         data\crash-test. Setup is one overdrafting WC, so the fee term of I1 is
+         never zero. Each round arms the victim(s), runs ONE operation through
+         the driver on accounts no other round touches, waits for the death
+         and its CRASHPOINT line on stderr (no line = INVALID, not passed),
+         restarts the dead from disk, and waits until settled: all nodes up,
+         lastApplied and digest equal per cluster, inDoubt 0 and locks 0 on
+         every node (I5). Then it checks I1 (money + fees), I4 (both halves
+         moved k times, k in {0, 1}), the answer against the state (COMMITTED
+         means k=1, ABORTED_* means k=0, NO REPLY allows either), the row's own
+         k, and liveness (a fresh cross-shard SP commits). -List, -Rows,
+         -Random, -Resume (reuse the cluster, rounds keep fresh accounts),
+         -KeepRunning, -StopOnFail. Evidence per run in logs\crash-test\<time>.
+       - 16 rows: every 11.6 row a kill can reach, plus the whole coordinator
+         cluster killed with its 'C' logged (12), the recovering leader killed
+         too (13), the overdraft fee with a lost reply (14), AMALGAMATE's
+         absolute set across recovery (15), and row 16 (below).
+       Result: 16 of 16 pass, twice (once fresh), 45-75 s per round, most of
+       it the JVM restart. On the rows where the attempt aborts, the answer
+       varies from run to run: ABORTED_CONTENDED when the abort answers first,
+       COMMITTED when the client library's re-sent request (same ClientRef)
+       reaches the new leader first and runs afresh under its ballot - once,
+       never twice. Both match the state, which is what is checked.
+       Planted bugs, each caught and reverted:
+       - the participant decides ABORT alone on recovery: row 8 fails I4
+         (c1 k=1, c2 k=0);
+       - coordinator recovery COMMITs an undecided 'P': row 16 fails I4. Row 5
+         does NOT catch it - c2 had voted YES there, so the wrong commit ends
+         consistent on both sides. Row 16 (c2 never prepares, c1 dies proposing
+         its timeout ABORT) exists for exactly that reason;
+       - exactly-once dedupe off: row 14 fails (the check charged twice, C=-42,
+         and the client told ABORTED_CONTENDED for a request that ran). The
+         setup WC failed first, with no crash at all: the client library's
+         send-to-every-node fallback delivers one request twice as a matter of
+         course, so dedupe is load-bearing on every request, not only retries.
+       Not covered here: kill -9 leaves the OS page cache, so it cannot test
+       fsync or power loss (5.3). Points sit only at outgoing messages; a kill
+       inside one storage transaction is KillMidExecuteTest's (5.4).
+  5.3  Durability audit: confirm max-promised-ballot and accepted entries are
+       persisted before the corresponding reply is sent.
+  5.4  Atomicity audit specific to SmallBank: confirm the balance write and the
+       fee_ledger write for an overdrafting WRITE_CHECK land in the SAME SQLite
+       transaction, and that both columns of an AMALGAMATE'd account are
+       written together. Under JPA the thing to verify is that these share one
+       transaction boundary and are not separated by a stray flush - log
+       org.hibernate.SQL and read the statement sequence once, by hand. A
+       FlushModeType.COMMIT writer (ARCHITECTURE 15.2) makes this true by
+       construction, so what you are really auditing is that the setting is
+       actually applied on the connection the execution engine uses. Kill the process between them if you can contrive it;
+       if the schema makes that impossible, say so in the test name - a test
+       that documents why a failure cannot happen is worth keeping.
+       This is also ARCHITECTURE 11.6's last row (WRITE_CHECK penalty, then a
+       crash before the fee_ledger update), moved here from 4.9: it is a
+       question about one storage transaction, which the simulator's
+       MemoryStorage cannot answer.
+       DONE 2026-10-06. The statement sequence was read by hand from a
+       recorder (storage/src/test SqlRecorder: a Hibernate Interceptor and
+       StatementInspector) and pinned in ExecuteAtomicityTest: one execute is
+       BEGIN, one SELECT per row, then - only at commit - INSERT
+       client_sessions, UPDATE account, fee_ledger, node_state, paxos_log,
+       then COMMIT. No write sits between two reads, so FlushModeType.COMMIT
+       is in force on the writer. AMALGAMATE's N1 is one row UPDATE setting
+       both columns. A trigger failing the last UPDATE, after the balance and
+       fee UPDATEs have reached SQLite, leaves none of them after a reopen.
+       KillMidExecuteTest does it for real: a child JVM halts at
+       beforeTransactionCompletion, with every write sent and no COMMIT, and
+       the restarted store holds none of it and executes it once. A planted
+       split commit fails all three ExecuteAtomicityTest cases.
+       Noted for M9: UPDATE paxos_log rewrites every column, both blobs
+       included, to change status - @DynamicUpdate would cut it to one.
+
+Exit criteria
+  - kill -9 on any node at any point, restart, and the cluster converges with
+    all invariants intact.
+
+================================================================================
+M6 - READS, LEASES, CONSISTENCY LEVELS              (est. 3-5 days)
+================================================================================
+The read path itself already exists - BALANCE has been served by the leader
+since M1 (that is the change SmallBank forced, ARCHITECTURE 12.0). This
+milestone is about making it CORRECT under partition and then offering weaker,
+cheaper levels as a deliberate choice.
+
+STATUS 2026-12-05: M6 CLOSED. 6.1-6.6 are done. 6.7 and the two measurement
+exit criteria (latency table, read% curve) moved to M7 (7.9, 7.10), where the
+measuring kit is built. The correctness criteria are met; see Exit criteria.
+
+Tasks
+  6.1  Heartbeats carrying lease promises; leader computes lease expiry as the
+       quorum minimum minus a drift margin.
+       DONE (M6 steps 2-5, built 2026-10-18 to 2026-10-22, tested 2026-12-04).
+       As built it is NOT a minimum over the followers' promise times: those
+       are readings of THEIR clocks, which the leader must never compare
+       with its own (ARCHITECTURE 12.2, AS BUILT). Each HEARTBEAT carries the
+       leader's sentAt. A follower that accepts it votes for no one (and
+       campaigns for no one) for leaseDurationMs on its own clock, and echoes
+       sentAt in a HEARTBEAT_ACK. The lease ends at the f-th freshest echoed
+       sentAt + leaseDurationMs - 2 x clockDriftPpm of it, all on the
+       leader's clock. The promise lives only in memory, so a restarted node
+       promises for leaseDurationMs from the moment its PaxosCore is built.
+       Fixed 2026-12-05: Node.start() opened the transport before the loop
+       ran PaxosCore.start(), so a restarted node could answer a PREPARE
+       before its restart promise was set. Now the promise is set in the
+       constructor, and Node hands nothing to the core before start().
+       Tests: PaxosCoreLeaseTest$FollowerPromise (7) and $LeaderLease (9),
+       NodeStartOrderTest (2). Planted bugs, each caught and reverted: the
+       10 of Phase A, plus 4 for the start-order fix.
+  6.2  Linearizable BALANCE under lease; fallback to a consensus read when the
+       lease has lapsed.
+       DONE 2026-12-04 (M6 step 6). PaxosCore.linearizableRead(read) runs the
+       read at once under a lease (canServeLeaseRead: leading, view executed,
+       lease live). Otherwise it parks the read with its arrival time and runs
+       it once the node still leads, its view has executed, and EITHER a lease
+       holds again OR f followers have acked a heartbeat sent strictly after
+       the read arrived - a confirmation round, not a log entry, so reads
+       never touch client_sessions or dedupe (ARCHITECTURE 12.2, as built).
+       Parked reads ride the next periodic heartbeat; they are dropped
+       unanswered on step-down and after clientRequestMs. TxnCore.readBalance
+       reads the row when the read RUNS, not when it arrives.
+       Tests: PaxosCoreLeaseTest$LinearizableRead (9) and TxnCoreReadTest (5).
+  6.3  Session tokens (lastAppliedSeq per cluster) for sequential/session
+       reads from any replica.
+       DONE 2026-12-04 (M6 steps 8 and 9; ARCHITECTURE 12.3, SESSION AND
+       EVENTUAL, as built). Plumbing: client.proto ClientRequest gained
+       level (unset = LINEARIZABLE) and session_seq; ClientReply gained
+       seen (cluster -> seq) and may name no leader; TPCAck gained seq.
+       core: ConsistencyLevel, Consistency(level, sessionSeq), and
+       Event.ClientRequest carries it. ForwardedRequest does NOT: a
+       follower answers every weak read itself, so what it forwards is a
+       write or a LINEARIZABLE read. Every reply says what it has seen: an
+       'N' its seq, a cross-shard COMMITTED both clusters' (c2's from the
+       ACK), a read its replica's lastApplied, a cached reply the leader's
+       lastApplied. PaxosCore.sessionRead runs on ANY node once
+       hasExecutedThrough(account, token): lastApplied >= token and no 'P'
+       at or below the token on that account still awaiting its outcome
+       (apply-at-commit: a 'C' runs at its 'P''s seq after the cursor has
+       passed it). Until then the read waits holding nothing, survives a
+       step-down, and is dropped after clientRequestMs. ShardBankClient
+       keeps the token per cluster, sends weak reads to its home replica
+       (nodes[clientId mod n]), and makes the next SESSION read of a
+       cluster LINEARIZABLE when a COMMITTED did not say where it executed
+       there (a cross-shard commit answered from the reply cache).
+       Tests: PaxosCoreSessionReadTest (7), TxnCoreWeakReadTest (6),
+       ShardBankClientTest (+3), seen in TwoPcExecutionTest and
+       TxnCoreCrossShardTest, codec round trips, ClientPathLoopbackTest
+       (+1: followers answer weak reads with the leader failed), and
+       SessionReadSimTest:
+       - readYourWritesAndMonotonicReads: 20 seeds, 5% of all messages
+         lost, one client depositing through the leader and reading
+         SESSION from each replica in turn: every read shows its own
+         deposits and never goes back. 1200 reads; 133 of them had to
+         wait for their replica to catch up to the token.
+       - sessionReadWaitsForTheCommitRow: c2's followers miss the COMMIT
+         of a payment's 'C'; with the client's token they wait for it.
+         20 seeds: all 40 follower reads found the cursor past the 'P'
+         and the 'C' missing - the case the cursor alone gets wrong - and
+         every SESSION read showed the payment; 39 of the 40 EVENTUAL reads
+         sent alongside showed N2 without it.
+       Planted bugs (6.3/6.4 together), 14, each caught and reverted:
+       - the cursor alone decides (awaiting 'P' ignored): the cross-shard
+         sim shows N2 without a payment the client was told about, besides
+         2 unit tests;
+       - the cursor ignored / a SESSION read answered at once / execution
+         never releasing a waiting read: the read-your-writes sim, the
+         partition sim and the unit tests;
+       - every awaiting 'P' blocking, even above the token; no expiry; a
+         step-down dropping waiting reads: the unit test written for each;
+       - a follower forwarding weak reads: all three sims, 4 unit tests;
+       - an 'N' reply, or a read's reply, saying nothing of its seq: the
+         read-your-writes sim (monotonic reads, for the second);
+       - the COMMITTED leaving out c2's seq, or the ACK carrying none: the
+         cross-shard sim and TwoPcExecutionTest;
+       - the client sending no token, or trusting one it cannot vouch for:
+         ShardBankClientTest.
+  6.4  Eventual reads from any replica.
+       DONE 2026-12-04 (M6 step 10). An EVENTUAL BALANCE is answered at once
+       by whichever replica it reaches, from what it has executed. The
+       driver's `level [linearizable|session|eventual]` sets what every BAL
+       after it asks for, and a weak read's line names the replica that
+       answered and what it had seen. SessionReadSimTest.
+       eventualAnswersThroughAPartition: a c1 follower cut off from both
+       peers answers every EVENTUAL read while a SESSION read with a newer
+       token waits there until the cut heals. 20 seeds: 2000 EVENTUAL reads
+       answered by the cut-off replica, 1981 of them missing a deposit some
+       client had already been told was COMMITTED - available, and stale,
+       which is the trade. 6.7 measures how stale.
+       6.5's A/B pin, run at each level: the same 2426 contended deposits,
+       deposit by deposit, with reads and without.
+  6.5  Confirm BALANCE still takes no locks at any level, and add the test that
+       pins it: a stream of BALANCE reads against a hot account must not raise
+       the abort rate of concurrent DEPOSIT_CHECKINGs by any amount at all.
+       ARCHITECTURE 12.3 explains why this is the interaction to guard - if
+       reads ever take shared locks under no-wait, your abort rate silently
+       becomes a function of your read percentage and every contention graph
+       in the project becomes meaningless.
+       DONE 2026-12-04 (M6 step 1). Confirmed: BALANCE takes no lock, under
+       the lease or while parked for the fallback (the only "level" so far is
+       LINEARIZABLE; 6.3/6.4 must keep it so - and do: the A/B pin below now
+       runs once per level, and TxnCoreWeakReadTest.weakReadsTakeNoLock).
+       Pinned twice:
+       - TxnCoreReadTest: a read leaves the lock table exactly as it found
+         it, and a deposit on the read's account proposes while the read is
+         parked;
+       - LeaseReadSimTest.readsDoNotMoveTheAbortRate: 10 seeds, one seeded
+         schedule of DEPOSIT_CHECKING(hot, 1) run with and without a
+         BALANCE(hot) every millisecond, through a second of lost acks (lease
+         lapses) and a leader crash (a new leader with no lease). Every
+         deposit's outcome is identical with and without the reads (2426
+         contended deposits; 9861 reads parked for the fallback). The reads go
+         through ShardedSim.submitWithoutDrawing, which draws nothing from the
+         network's random stream, so the comparison is event for event, not
+         statistical: "by any amount at all", literally.
+  6.6  Test: `chaos clock-skew` + partition, assert the lease path never
+       returns a value older than a completed write (and that the fallback
+       engages when it should).
+       DONE 2026-12-04 (M6 step 7), in the simulator rather than as a `chaos`
+       command. ShardedSim gained setDriftPpm (the node's VirtualClock drifts,
+       AND its timers run on that clock), cut(a, b) (a link loses everything,
+       clients still reach both ends) and submitTo(node). The check needs no
+       model: the hot account only receives DEPOSIT_CHECKING(hot, 1), so a
+       read sent after k deposits were answered COMMITTED must show at least
+       C + k. LeaseReadSimTest, 20 seeds each:
+       - partitionedLeaderStopsReadingFirst: drift at the configured bound
+         (leader -200 ppm, followers +200), the leader cut from one follower,
+         which campaigns against the other for ~2.7 s and is refused, then
+         cut from both. No read anywhere is stale; the old leader's last
+         answer comes before its successor's leadership begins (the M6 exit
+         criterion); reads still sent to it wait, and are dropped when the
+         cut heals and it hears of the new leader.
+       - fallbackWaitsThenAnswers: every c1 ack lost for a second while the
+         leader keeps leading. Reads sent after its lease ran out are
+         answered only once acks return - all of them, none stale.
+       Planted bugs (6.2/6.5/6.6 together), each caught and reverted:
+       - leader answers every read at once (the pre-M6 path): all three sim
+         tests, 8 unit tests;
+       - a follower votes inside its promise: the partition sim catches a
+         STALE READ end to end (far wins bridge's vote while old still holds
+         a lease built on bridge's acks), besides 3 unit tests;
+       - BALANCE holds a shared lock until answered: the 6.5 A/B pin, both
+         6.6 sims and 2 TxnCoreReadTest cases;
+       - any f acks confirm a parked read / a same-reading heartbeat confirms
+         / the view not waited for / no expiry / an ack or the view's last row
+         releases nothing / step-down keeps parked reads: each caught by the
+         PaxosCoreLeaseTest$LinearizableRead case written for it, the first
+         and last by a sim as well.
+       Not caught by the sim, by design: the drift margin itself. At +-200
+       ppm it is 0.2 ms, and the sim's one-way latency (at least 1 ms) alone
+       outlasts it; PaxosCoreLeaseTest.leaseRunsFromSentAt pins the margin.
+  6.7  Staleness histogram under EVENTUAL: measure the gap between a committed
+       write and the first replica read reflecting it, during a partition.
+       Measured staleness rather than asserted staleness is rare and cheap.
+       MOVED to M7 as 7.10 (2026-12-05). It is a measurement, and M7 builds
+       the kit for it: the open-loop generator, HDRHistogram, CSV and plots.
+       M6 already shows THAT an EVENTUAL read is stale under partition
+       (SessionReadSimTest: 1981 of 2000 reads from a cut-off replica); 7.10
+       measures HOW stale, in milliseconds, on the real cluster.
+
+Exit criteria (status 2026-12-05)
+  - A partitioned old leader stops serving lease reads before the new leader
+    starts serving writes.
+    MET: LeaseReadSimTest.partitionedLeaderStopsReadingFirst, 20 seeds,
+    drift at the configured bound.
+  - Latency table across the three levels, AND the throughput-vs-read%
+    divergence curve (ARCHITECTURE 12.3) - EVENTUAL scaling with replicas
+    while LINEARIZABLE flattens at the leader's capacity.
+    MOVED to M7 (7.9). The curve cannot come from the simulator: ShardedSim
+    charges network delay (1-10 ms) and nothing for a node's own work, so
+    no leader ever saturates there and LINEARIZABLE cannot flatten.
+  - Read percentage has no measurable effect on write abort rate.
+    MET, more strictly than asked: LeaseReadSimTest.readsDoNotMoveTheAbortRate
+    runs one schedule with and without reads, at every level, and every
+    deposit's outcome is identical (6.5).
+
+Concepts: linearizability, sequential/causal/eventual, read-your-writes,
+leader leases, why "strong consistency" is an ambiguous phrase, why single-key
+reads let you skip MVCC entirely.
+
+================================================================================
+M7 - BENCHMARK, DONE HONESTLY       (est. 4-6 days; 8-11 with 7.7-7.13)
+================================================================================
+What it is for: M1-M6 proved the system CORRECT. M7 measures what each part
+COSTS - a Paxos round (M1), contention under no-wait locks (M3), 2PC (M4),
+the read levels (M6) - in a way a senior engineer will trust. The hard part
+is not getting a big number but not fooling yourself: the right workload
+(7.1, 7.2), the right way to send load (7.3), the right statistics (7.4), an
+honest setup (7.7), and a prediction written down before each measurement.
+
+Added 2026-12-05, aimed at the README's readers (senior engineers, hiring
+managers): 7.7-7.13, including 6.7 and M6's two measurement criteria.
+PREREQUISITE before publishing any number: 5.3, the durability audit. The
+first question about a throughput figure is "is every acknowledged write
+fsync'd?", and the answer has to be tested, not assumed.
+
+Order (2026-12-05): 7.2 -> 7.1 -> 7.3 -> 7.4 -> 7.5 -> 7.7 -> 7.6 -> 7.8 ->
+7.11 -> 7.9 -> 7.10 -> 7.12 -> 7.13. TRANSACT_SAVINGS first because the mix
+profiles need it; the measuring kit (7.1-7.5) before any graph; the honest
+setup (7.7) before the first graph, or every graph is re-run; 7.11 reuses
+7.8's failover run; the README results section last.
+
+Tasks
+  7.1  bench/: the full SmallBank workload with named mix profiles
+       (ARCHITECTURE section 20). Parameters: mix profile, account selection
+       (uniform / zipfian / hotspot / household), Zipfian theta, hotspot size
+       and probability, remotePartnerProbability, target rate, duration,
+       warmup, client count.
+       Switch to the `bench` balance profile here. Running a benchmark on the
+       demo profile (savings=10, checking=10) measures your initial conditions,
+       not your system - see ARCHITECTURE section 4.
+       DONE 2026-12-05 (tests written, not yet run). bench/ depends on core,
+       shard and client only. config/mixes.yaml holds ARCHITECTURE 20's five
+       profiles as {BAL, DEP, WC, SP, AMG, TS} shares, all six required, summing
+       to 100. config/cluster-3x3-bench.yaml is cluster-3x3.yaml with three
+       changes: balances 100000/100000, enableTransactSavings true, and its own
+       data dir (./data-bench), because nodes seed only an EMPTY database.
+       - Workload.op(k): operation k from (seed, k) alone, its own generator
+         per k, so the same seed sends the same operations however the client
+         threads interleave. Draw order: type, N1, then remote-or-not and the
+         partner, then the amount, so a --remote sweep changes only partners.
+       - Partner: remote with probability --remote, drawn from the same picker
+         until it lands on the right side and is not N1 (100 tries, then a
+         uniform pick of that side).
+       - Selection: uniform; zipfian (YCSB's generator, theta in [0, 1)); and
+         hotspot (exactly p of accesses to the hot set). Popularity is a seeded
+         shuffle of the accounts, never the low ids, so the hot set lands on
+         every cluster; the header prints it by cluster. household is refused
+         with a pointer to 8.10, the experiment it exists for.
+       - Amounts 1..--max-amount. TRANSACT_SAVINGS only deposits, as in
+         canonical SmallBank: it is the one operation that adds to savings.
+         Its refused-withdrawal branch stays the simulator's to exercise.
+       - Runner: one platform thread per ShardBankClient (submit() is
+         synchronized, which pins a Java 21 virtual thread). Unpaced by
+         default; --rate R sends operation k when it is due, at start + k/R,
+         and reports how late it went: the schedule 7.3 builds on.
+       - Results per operation type: committed, contended, no-funds, refused,
+         no reply; goodput in committed tx/s; WRITE_CHECK's penalty rate; and
+         the share of TWO-ACCOUNT operations that crossed shards (14.4).
+       - Refused before anything is sent: a mix with TS on a config that turns
+         it off; demo-sized balances in the config; a cluster whose data dir
+         holds demo balances anyway (found by the start scan); --remote above
+         0 on one cluster. Each refusal names the fix.
+       - A scan of every balance before and after the run. It gives the
+         savings guard owed by 7.2, and I1 from outside: the end total must
+         equal the start plus every COMMITTED deposit, check (with its
+         penalty) and savings deposit. An unanswered request widens that to a
+         range; an unanswered transfer makes a miss INCONCLUSIVE rather than
+         FAILED, because it could be half-applied at scan time. That is 7.8's
+         "acknowledged writes lost: 0", available on every run.
+       Tests: MixProfileTest 7, AccountPickerTest 9, WorkloadTest 10,
+       BenchConfigTest 5, MoneyTallyTest 5, ReportTest 2. Not covered by a test:
+       BenchMain's order of steps, the Runner's threads and BalanceScan, which
+       need a live cluster.
+       PREDICTION to check on the first real run: at bench balances, savings
+       falls fast in ANY mix with AMALGAMATE. Each AMG zeroes one account's
+       savings, so after t seconds about e^(-AMG rate x t / 9000) of accounts
+       still have theirs. smallbank-canonical at 1000 tx/s for 70 s gives
+       e^(-1.17), about 31%: a ~69% fall, so the 20% guard fires. TS refills
+       about 0.15 x 1000 x 70 x 50 = 0.5M of the 900M seeded: it sets the level
+       savings settles at (about the mean TS amount per account at this mix),
+       it does not keep savings near 100000. Two ways to read runs, then:
+       compare only equal mix, start state and length (the guard's advice), or
+       warm up until the fall stops (several 9000 / AMG-rate time constants).
+  7.2  Turn on TRANSACT_SAVINGS for any run longer than a couple of minutes,
+       and record in the output metadata which mix produced each result.
+       ARCHITECTURE 7.2 is the reason: without it, savings drains monotonically
+       to zero, AMALGAMATE degenerates, and WRITE_CHECK's penalty rate becomes
+       a function of elapsed time rather than of the parameters you are
+       sweeping. Add a guard that WARNS at the end of a run if savings_total
+       dropped by more than, say, 20% - a benchmark harness that tells you your
+       workload went non-stationary is worth the fifteen minutes.
+       OPERATION DONE 2026-12-05. Resolver: ABORTED_INSUFFICIENT_FUNDS if
+       S(N) + V < 0 (reaching exactly 0 commits; checking is never counted),
+       else one add delta S(N) += V, no fee. TxnCore admits it only when the
+       new required key system.enableTransactSavings is true (beside
+       system.penalty, not under a workload: section as the ARCHITECTURE 20
+       sample has it), and refuses V = 0 as INVALID_ARGUMENT. Admission is
+       the only place the switch is read: a TRANSACT_SAVINGS in the log
+       executes on every replica whatever its own config says, so replicas
+       configured differently can disagree about what to accept, never about
+       what happened. Both shipped configs keep it false. The driver accepts
+       TS(n, v). Storage needed no change: deltas were already generic.
+       Tests: ResolverTest (+3), TxnCoreTransactSavingsTest (5: commit into
+       savings, funds abort leaves no lock, V = 0, holds N's lock until it
+       executes, a replica configured off still executes it), ConfigLoaderTest
+       (4), and ShardingDifferentialTest with it enabled on both layouts:
+       signed amounts, 100 seeds, 289 committed and 63 refused for funds, the
+       same answers on C=1 and C=3, with the InvariantChecker's I1 now
+       counting it as money in or out. Planted bugs, 10, each caught and
+       reverted (including dropping it from the I1 checker, which the
+       differential then flags). Not covered by a test: ReplicaMain passing
+       the config value through - one line of wiring.
+       STILL OWED, with the bench: the metadata line naming the mix (7.5) and
+       the end-of-run savings-drop warning (7.1) - both need the bench.
+       Savings warning DONE with 7.1 (BenchMain.savingsLine). The mix and its
+       six shares head every report (BenchConfig.describe); 7.5 writes that
+       line into the result file. DONE with 7.5: run.json's parameters.mix
+       and shares, and the setup line's mix part under every graph.
+  7.3  OPEN-LOOP generator with an intended-arrival schedule; latency measured
+       from intended start (coordinated omission - ARCHITECTURE section 16).
+       ShardBankClient allows ONE request in flight per client (submit is
+       synchronized), so the generator keeps a pool of clients, each with
+       its own client id, sized by Little's law: in flight = rate x latency.
+       At 1000 tx/s and a 50 ms p99, that is 50 busy clients; size for the
+       tail with headroom. A request whose intended time passes while every
+       client is busy still counts from its intended time: that wait IS
+       latency.
+       Since 7.1: Runner already sends operation k when it is due (--rate) and
+       reports the latest send. What is left here: latency measured from the
+       due time (with 7.4's histograms), Poisson arrivals as an option, and the
+       pool-sizing rule.
+       DONE 2026-12-05 (tests written, not yet run).
+       - Schedule: --arrivals poisson (the default with --rate: exponential
+         gaps, mean 1/rate, seeded, drawn in order of k under a lock, so the
+         same seed gives the same due times) or fixed (start + k/rate exactly).
+         Only slots due before the end are handed out.
+       - Timing, one rule. A request whose client was free when it fell due is
+         measured from its send. One that found every client busy is measured
+         from its due time: the wait for a client is latency. A stall makes
+         every client busy, so whatever falls due during it is measured from
+         when it was due, and the stall is in the numbers.
+       - Why not always from due: MEASURED on this machine (Windows, Java 21),
+         LockSupport.parkNanos wakes ~15 ms late and Thread.sleep ~1 ms late.
+         A loopback request takes about that long, so counting the bench's own
+         timer as latency would roughly double it. The Runner now sleeps with
+         Thread.sleep (7.1 used parkNanos), and the report gives the timer's
+         lateness separately: mean and max, "not counted".
+       - Pool check: Little's law from the run, busy clients = sent/s x mean
+         service time, against the pool size; the share of requests that
+         waited for a client, and their mean wait. Above 1% it warns: in a
+         healthy run that is the pool, so rerun with more clients (it suggests
+         a number); if more clients do not help, the cluster is saturated.
+         Closed loop, the report says instead that a stall would go unmeasured.
+       - The table gains mean response and service time per type. Means only,
+         because Little's law needs means; percentiles are 7.4's. Closed loop
+         they are equal; open loop they differ exactly by the waits.
+       - A paced run whose pool falls 10 s behind stops, and the report counts
+         the slots due before the end that never went out.
+       - --arrivals without --rate is refused: it would label a closed loop.
+       Tests: TimingTest 5, ScheduleTest 7, ReportTest +3 (means per type,
+       Little's law, the late warning), BenchConfigTest +1. Not covered: the
+       Runner's threads and sleeps, which need a live cluster.
+       For 7.11: one open-loop run already holds both numbers - response time
+       (from due) and service time (from send, what a closed-loop tool would
+       report). During a stall they come apart.
+       FOUND ON THE FIRST LIVE RUN (2026-12-05): every run failed at once with
+       "balance scan failed: ... no reply within 5000 ms" from a healthy
+       cluster. The bench JVM's first gRPC requests (Netty and protobuf
+       loading) wait on one shared cold start, which grows with the pool:
+       measured 1.7 s with 1 client, 2.3 s with 4, 3.1 s with 16, and over the
+       5 s deadline with 32, where every client's first read failed and its
+       second took ~3 s. Fix: BalanceScan.connect - each client reads one
+       account per cluster, retrying for up to 60 s, before the first scan;
+       printed as "connected N clients in X ms", never measured. Scan reads now
+       retry an unanswered read up to 3 times. Also seen, for later (7.7, M9):
+       steady-state LINEARIZABLE reads took 10-40 ms each on loopback, far
+       above what a lease read should cost; find out where it goes.
+       FOUND ON THE SECOND LIVE RUN (same day): with the connect step the run
+       went ahead, but the cluster answered ~1 tx/s with 210 unanswered, and
+       the end scan got no reply from c1 for 15 s. Not a bench bug: the
+       machine (i5-9300H, 4 cores / 8 threads, 7.8 GB RAM) cannot host 9
+       default JVMs + the bench JVM + an IDE. Measured under 16 closed-loop
+       DEPOSIT clients: CPU 100%, 500-1600 hard page faults/s, free RAM down
+       to ~800 MB, ~45 tx/s, p99 1.8 s. The node JVMs had only half their
+       memory resident (1.5 of 3.0 GB) and young GCs averaged 25-56 ms. A
+       flight recording of c1's leader under load: its loop thread ~0.1% of
+       the machine, its C2 compiler threads ~20% - still compiling an hour
+       after start, as each new kind of load reaches each of the 10 JVMs.
+       Nodes starved of CPU answer pings over 1 s late (2-5% of pings, per
+       /health), which is past leaderSuspicionMs = 1000: followers start
+       elections, c1's ballot went (35,n3) -> (50,n2) -> (61,n1) -> n2 in one
+       session, and requests in flight die with the old leader. Overload
+       feeding elections feeding more load is a metastable failure - a
+       finding for 7.7 and M9, not just a laptop problem.
+       FOR LOCAL RUNS: start nodes with a small fixed footprint (no flags are
+       passed today: run-cluster.ps1 runs plain java -jar), give the JITs a
+       long warmup, use few clients, and state the hardware and JVM flags
+       beside every published number.
+       FOUND ON THE THIRD LIVE RUN (same day) - A METASTABLE FAILURE, NOT
+       JUST A SLOW MACHINE. Fresh cluster (reset, start), then an open loop
+       at only 8 ops/s, 16 clients. Committed fell to ~0/s within a minute,
+       unanswered grew at 3.2/s (16 clients x one 5 s timeout each), and it
+       never recovered: 5 of 9 nodes stopped answering /health, leaving c1
+       and c2 a leader without a majority. The hung nodes' loop threads were
+       at 100% CPU with ~26,000 messages queued (n1: 8,661 ACCEPT, 9,010
+       CATCHUP_RESP, ~7,800 TPC status/abort, 644 HEARTBEAT), draining at
+       ~55/s on n1 and ~12/s on n4 with NO load - roughly 15 ms of loop CPU
+       per message. Three things turn "behind" into "stuck":
+         1. PaxosCore.onHeartbeat calls a node "stalled" if nothing executed
+            since the previous heartbeat, and a stalled node re-asks catch-up
+            with force=true, past the catchUpRequestedTo dedup. A backlogged
+            loop processes its queued heartbeats back to back, so EACH one
+            counts as stalled and asks for the same range again; the leader
+            answers every copy. The slower a follower, the more duplicate
+            CATCHUP_RESPs it is sent. requestOutcomes adds one CatchUpReq per
+            awaiting 'P' per heartbeat on top.
+         2. The client, silent for attemptTimeoutMs (1 s), sends the request
+            to every node of the cluster: once the cluster is slower than
+            1 s, each request becomes 4 sends plus the forwards.
+         3. The loop's inbound queue is unbounded, so nothing is ever shed;
+            and ~15 ms of CPU per message (Hibernate + sqlite per ACCEPT,
+            the config's groupCommit* settings unused but for a JDBC batch
+            size) leaves no headroom to dig out.
+       Recovery needs a restart. Nothing in ROADMAP or ARCHITECTURE covers
+       overload yet: it needs an item of its own, before numbers are
+       published - catch-up with one request in flight per follower,
+       a client retry budget, a bounded queue that sheds what the protocol
+       can lose, and a cheaper ACCEPT.
+  7.4  HDRHistogram PER OPERATION TYPE, not just aggregate. Report
+       p50/p95/p99/p99.9; discard warmup; repeat runs. An aggregate histogram
+       over a five-operation mix is close to meaningless - it is a blend of a
+       lease read and a two-round distributed transaction, and its p99 moves
+       when you change the mix even if nothing got slower.
+       DONE 2026-12-05 (tests written, not yet run). The user chose to go on
+       with closed-loop runs and leave the overload fix (7.3's notes) for
+       later.
+       - Results keeps, per type, two HdrHistograms (ConcurrentHistogram, us,
+         3 significant digits): response time and service time. The exact
+         sums stay too, for the means Little's law needs. No all-types row.
+       - latencyReport: count, mean, p50/p95/p99/p99.9, max per type. A closed
+         loop prints one table (response = service); an open loop prints both,
+         and the gap between them is 7.11's demo. A no-reply request counts at
+         the time the client gave up: a floor, so a stall raises the tail
+         instead of vanishing from it.
+       - A percentile with fewer than 10 samples above it is marked '*': a p99
+         needs 1,000 samples of its type, a p99.9 10,000. At the laptop's
+         ~11 tx/s over 5 types, 60 s gives ~135 per type - only the p50 is
+         real. For a p99 per type, --duration of about 8 minutes.
+       - The pool warning (7.3) now suggests rate x p99 clients, as planned,
+         instead of 4 x the mean busy count.
+       - --repeats N: warmup + duration N times in one process, each reported,
+         then goodput and each type's p50/p99 as median [lowest - highest] -
+         the noise floor any comparison must clear. Repeats continue one
+         seeded operation stream (Runner firstOp/opsUsed) instead of replaying
+         it, and each salts its arrivals. The start and end scans and the money
+         check span all repeats. Repeats share the cluster's state: savings
+         keep falling across them (7.2), which the summary says.
+       - Discarding warmup was already in place (7.1/7.3).
+       Not done here: histogram files (7.5 writes them - DONE, percentiles.csv),
+       and a test of Runner's op continuity across repeats (it needs a cluster).
+       Tests RUN 2026-12-07: green after one fix to the TEST - ReportTest
+       asserted a closed loop's report lacks the words "service time", which
+       its own header contains ("response time is service time"); it now
+       checks for the open loop's table titles instead.
+       FOUND ON LIVE RUN 4 (closed loop, 4 clients, --repeats 3, warmup 60,
+       duration 120): repeats 1-2 gave ~19-22 tx/s; repeat 3 fell to 1.4 tx/s
+       with a third of requests unanswered (all of c2's accounts), and the
+       end scan failed. Not the laptop alone - two findings, from the node
+       logs and the databases:
+       - AN ELECTION STORM. There are no checkpoints until 9.7, so every
+         election ships and re-writes the WHOLE log - about 2,200 entries per
+         node by then. c1 went from ballot round 4 to 37 in two minutes and
+         recovered; c2 started at 20:14, reached round 145 by the end of the
+         bench and 307 with no clients at all. c3 never changed leader. Most
+         likely an expensive election makes nodes miss heartbeats, which
+         starts the next one, so long runs get worse. ELECTION COST FIXED
+         in 2.8: a NEW_VIEW now carries only the candidate's unfinished
+         tail. Whether that ends the storm is not measured yet: rerun this
+         and compare the ballot rounds.
+       - A 2PC RECOVERY BUG the storm exposed, which stopped c2 for good at
+         seq 2188: FIXED, see 4.8.
+       Also seen: /health kept reporting c2's nodes ready and serving while
+       nothing could execute, and each node logged the same stack trace ~4
+       times a second (30 MB). Windows shows logs\nN.log as 0 bytes while the
+       node holds it open; the content is there.
+  7.5  CSV/JSON output + a plotting script (Python/matplotlib is fine).
+       DONE 2026-12-07 (bench tests RUN: 80 green). Every run that gets past
+       its start scan writes results/<yyyyMMdd-HHmmss>_<mix>/ (--out moves it):
+       - run.json: status (incomplete / complete / failed + why), the full
+         command with every default spelled out (BenchConfig.args, which
+         parses back to an equal config), the parameters (theta only for
+         zipfian, the hot set only for hotspot: a knob nobody varied must not
+         look like one), the setup and its setup line (7.7), each repeat's
+         counts, goodput, abort rate, pool check and per-type response AND
+         service latency (mean, p50-p99.9, max, and which percentiles are
+         thin), the savings guard and the money check as numbers.
+       - ops.csv: one row per repeat and type with the parameters on every
+         row, so a sweep's files concatenate into one table; an ALL row per
+         repeat with counts and goodput and NO latency (7.4's no-blend rule).
+       - percentiles.csv: each type's whole distribution, both kinds - the
+         data of an .hgrm file (HdrHistogram percentile iteration, 5 ticks).
+       - report.txt: the console, byte for byte (a tee).
+       Written at the start, after every repeat and at the end or failure,
+       each file through a .tmp and a rename: a run that dies keeps the
+       repeats it finished (run 4 lost two good repeats to its end scan).
+       A refused or unreachable run writes nothing. A write failure warns
+       once and does not stop the run. --note records what the bench cannot
+       see (node JVM flags, VM type) and joins the setup line.
+       Setup (Setup.java): the bench machine (CPU name from the registry,
+       /proc/cpuinfo or sysctl; threads; RAM in GiB, as Windows shows it),
+       the bench JVM, and from the cluster config: nodes by host, loopback or
+       not, storage engine and synchronous mode, 2PC order, timeouts.
+       scripts/plot.py (matplotlib): list (one line per run), latency
+       (graph 5: p50/p99 per type, median of repeats, whiskers lowest to
+       highest, faded where thin), spectrum (latency against percentile;
+       an open loop draws response solid and service dashed - 7.11's
+       picture), sweep (graphs 1, 2, 6: --x remote|cross|theta|hotspot-*|
+       rate|clients, --y goodput,abort,p50..p99.9, --by-op, --control with
+       --relative). Every graph prints the setup parts its runs share under
+       it; a sweep names what varies along x, and WARNS on screen and under
+       the graph when anything else differs (ARCHITECTURE 16's confound).
+       Incomplete runs are skipped unless --include-incomplete; a single-run
+       graph of one says RUN FAILED under it. Colours follow the operation
+       (BALANCE is always blue), validated for colour-blind separation.
+       Tests: ResultFilesTest 11, JsonTest 4, SetupTest 5, BenchConfigTest +2.
+       Checked end to end without a cluster: the real writer fed SYNTHETIC
+       numbers, every plot drawn and looked at, run.json parsed by Python's
+       and Node's strict JSON parsers. Not covered: BenchMain's wiring on a
+       live cluster (the first real run will show it); a smoke run with no
+       cluster printed the setup line, exited 1 and wrote no directory.
+       OWED BY 7.6, found here: graph 5 and the exit criterion need
+       SEND_PAYMENT and AMALGAMATE split into one-shard and cross-shard
+       (co-located arity-2 < cross-shard arity-2). Results keeps one
+       histogram per TYPE, so at --remote 0.5 that line is a blend of the
+       two. Either split the histograms by crossShard, or draw graph 5 from
+       two runs, --remote 0 and --remote 1. The throughput timeline graph 3
+       needs (committed per 100 ms) is 7.8's.
+  7.6  Produce graphs 1, 2, 5 and 6 from ARCHITECTURE section 16.
+       For graph 1, sweep remotePartnerProbability at a FIXED mix - read
+       section 16 on why sweeping the mix instead confounds the result.
+       Run the `single-shard-only` profile as the control: it is the ceiling
+       with 2PC structurally impossible, and every other number should be
+       reported as a fraction of it.
+       Throughput everywhere means COMMITTED tx/s (goodput), with the abort
+       rate beside it: an aborted transaction is work, not output.
+  7.7  HONEST SETUP. Nine nodes on one machine talk over loopback, where a
+       hop costs microseconds. That makes 2PC look far cheaper than it is
+       across real machines, so graph 1 would understate the project's own
+       point. Do one of these, or both, labelled:
+       - an injected one-way delay per peer message: a transport setting,
+         default 0, applied in GrpcTransport's sender, and every result that
+         used it says "emulated network, +X ms per hop";
+       - a run on 3 small cloud VMs, each cluster's 3 replicas spread over
+         all 3 VMs, so a quorum really crosses machines.
+       Every result file records its setup, and every graph prints it under
+       the plot: machine, nodes per machine, injected delay, storage engine
+       and synchronous mode, mix profile, account selection, run length,
+       warmup, repeats.
+  7.8  FAILOVER TIMELINE (graph 3, ARCHITECTURE 16). Committed tx/s in 100 ms
+       buckets while the open-loop bench runs and c1's leader is killed with
+       kill -9 mid-run (crash-test.ps1 already does the process handling).
+       Annotate: the kill, the new leader elected, and throughput back to 90%
+       of its level before. WRITE THE PREDICTION FIRST, from the config:
+       leaderSuspicionMs plus its jitter, one PREPARE round, the NEW_VIEW
+       rows, and the in-doubt 2PC of 4.8. Then measure, and explain any gap.
+       After each run, check what crash-test.ps1 checks: I1 against the
+       bench's own tally of what it was told COMMITTED (a NO REPLY widens it
+       to a range), I4, I5. "Acknowledged writes lost: 0" goes under the
+       graph. Repeat 5+ times and report the spread of the time without a
+       leader. M10.9's GIF is this run, recorded.
+  7.9  READ LEVELS (moved from M6's exit criteria). With the read-heavy mix:
+       - p50/p99 of BALANCE at each level at a fixed write rate. Split
+         LINEARIZABLE into lease hits and fallback reads, and SESSION into
+         answered at once and waited for the token;
+       - throughput ceiling at each level as read% goes 0 -> 100: EVENTUAL
+         should scale with replicas, LINEARIZABLE flatten at the leader's
+         capacity. That divergence is why the levels exist (ARCHITECTURE
+         12.3).
+       ShardBankClient sends weak reads to its home replica (client id mod
+       n), so the pool needs client ids that cover every replica.
+  7.10 STALENESS (was 6.7). Under EVENTUAL, during a partition: the time from
+       a write's COMMITTED reaching the bench to the first read on each
+       replica that reflects it. Measured at the bench, on one clock. Reuse
+       6.6's grow-only trick: a hot account that only ever receives
+       DEPOSIT_CHECKING(hot, 1), so a balance of C + k means that replica has
+       seen exactly k deposits - no model needed. Report healthy followers
+       and the cut-off replica separately, p50/p99/max. A gap below zero (a
+       follower applied before the reply reached the bench) counts as 0.
+       Needs a PEER-ONLY partition on the real cluster: POST /fail cuts
+       client traffic too (DisconnectableTransport), so a failed replica
+       could not answer the reads being measured. Add e.g. POST /isolate:
+       peers cut, client port open.
+  7.11 COORDINATED-OMISSION DEMO. Run 7.8's failover twice: once with a
+       closed-loop client (next request only after the last reply) and once
+       with 7.3's open loop, and put the two p99s side by side. The closed-
+       loop one looks better and is wrong: while the cluster had no leader,
+       it simply stopped sending. One small table, about an hour once 7.3
+       exists, and the clearest proof that the methodology is understood
+       rather than copied.
+  7.12 ABLATION TABLE: each design choice, what it buys, what it costs.
+       Start with the switches that exist:
+       - 2PC prepare order, parallel vs serial (4.7; in the simulator 56.0
+         vs 66.0 ms per cross-shard commit) - now on the real cluster;
+       - lease reads vs the confirmation round (6.2): BALANCE latency with
+         leases, and with every read forced through the fallback. Needs a
+         bench-only switch, since TimeoutConfig rightly refuses a zero lease.
+       M9 extends the table with its optimization ladder (pipelining, group
+       commit, batching). A choice that cannot be switched off is explained
+       in the README's design section, not measured.
+  7.13 RESULTS SECTION OF THE README (R5: written when the milestone ends).
+       Top, for a reader with 30 seconds: one sentence, the 7.8 graph, and a
+       headline table: committed tx/s on the single-shard-only control; p99
+       BALANCE and p99 cross-shard SEND_PAYMENT; time without a leader on
+       failover; acknowledged writes lost across N kill -9 runs; simulated
+       fault schedules run / invariant violations; planted bugs caught.
+       Below it, for engineers: graphs 1, 2, 5 and 6, the read-level table
+       and curve, staleness, the coordinated-omission table, the ablation
+       table, a CORRECTNESS SCOREBOARD (DST seeds x operations, crash-test.ps1
+       rounds, the planted-bug counts recorded in this file, Porcupine once
+       M10.1 exists), the methodology, and ARCHITECTURE 22's known limits.
+       Rules: only measured numbers; no comparison with etcd, CockroachDB or
+       Spanner (different hardware, different guarantees); spread over 3+
+       repeats, never a single run.
+
+Exit criteria
+  - Reproducible numbers with a documented methodology section, including the
+    coordinated-omission correction and why it matters.
+  - Per-operation p99 table whose shape matches the architecture: BALANCE <
+    arity-1 writes < co-located arity-2 < cross-shard arity-2. If it does not,
+    you have found a bug, and that is this milestone doing its job.
+  - (2026-12-05) The failover graph, with its prediction beside it and
+    "acknowledged writes lost: 0" under it, from 5+ runs.
+  - (2026-12-05) The read-level table and curve, and the staleness histogram
+    (from M6).
+  - (2026-12-05) The coordinated-omission table, the ablation table, and a
+    setup line under every graph.
+
+Concepts: Little's law, coordinated omission, tail latency, Zipfian hotspots,
+why a mixed workload needs per-operation histograms, control groups, goodput
+vs throughput, ablation, prediction before measurement.
+
+================================================================================
+M8 - RESHARDING (THE BONUS ARCHITECTURE)            (est. 6-9 days)
+================================================================================
+Tasks
+  8.1  Transaction history collector (last N operations, ring buffer in the
+       control plane or scraped from client history). Record the operation
+       type alongside the accounts - the partitioner needs to distinguish
+       arity-1 from arity-2 accesses, and 8.5 optionally needs the type.
+  8.2  Hypergraph builder (ARCHITECTURE 14.2):
+         vertices = accounts, weight = access count over ALL operations
+         edges    = arity-2 operations ONLY (SEND_PAYMENT, AMALGAMATE)
+       Arity-1 operations contribute vertex weight and no edge. This is the
+       SmallBank change and it is what gives the graph hot-but-unconnected
+       vertices, which is what makes the balance constraint actually bind.
+  8.3  Partitioner v1: greedy affinity. Get the pipeline working end to end.
+  8.4  Partitioner v2: label propagation with a balance cap.
+  8.5  Partitioner v3: Fiduccia-Mattheyses refinement pass.
+       Report cut weight and balance for all three - that comparison is itself
+       a nice README table.
+  8.6  ABLATION: run the best partitioner with the balance constraint OFF
+       (eps = infinity) and ON (eps = 0.05). Report cut weight AND per-shard
+       load for both, then run the benchmark on both layouts. The unconstrained
+       one should show a lower cut and worse throughput - it will have piled
+       the hot DEPOSIT_CHECKING accounts into one shard because moving them
+       costs nothing in cut weight. One config flag, and it turns "there is a
+       trade-off between cut and balance" from an assertion into a measurement.
+  8.7  Migration plan output: (key, fromCluster, toCluster) triplets;
+       PrintReshard. Accounts migrate WHOLE - both balances together. The
+       partitioner partitions accounts, never fields.
+  8.8  Offline migration executor (Design 1 in ARCHITECTURE section 14.5).
+  8.9  Online migration executor (Design 2): FREEZE -> MIGRATE_IN(key, savings,
+       checking) -> MIGRATE_OUT -> epoch bump, batched, with WRONG_SHARD-driven
+       client retries.
+       FREEZE must treat a key as held if any uncommitted 'P' entry names it,
+       not just if the in-memory lock table has it - an in-flight cross-shard
+       AMALGAMATE has already frozen a value read from that account, and
+       migrating it out from under that transaction is a lost update
+       (ARCHITECTURE 14.5). Use paxos_log_keys for the check.
+  8.10 Benchmark with a "household" affinity workload; produce the
+       before/after graph (graph 4 in ARCHITECTURE section 16). Report
+       cross-shard % over ARITY-2 OPERATIONS, not over all operations - the
+       latter is diluted by arity-1 traffic and understates your own result by
+       roughly the arity-2 fraction of the mix.
+  8.11 THE COLLATERAL-BENEFIT MEASUREMENT (ARCHITECTURE 14.4). Plot p99 and
+       abort rate of DEPOSIT_CHECKING and WRITE_CHECK before and after
+       resharding. Their code path and their routing are IDENTICAL in both
+       runs - they are single-shard either way - so any improvement can only
+       come from cross-shard operations no longer holding locks across a
+       network round trip on the accounts they wanted.
+       This is the most persuasive figure in the project and it exists only
+       because SmallBank has single-shard operations to act as the control.
+       Seed the generator identically and snapshot/restore balances between
+       runs, or the comparison is worthless.
+  8.12 Test: migration interrupted by a leader failure; conservation holds
+       (including fees) and every key has exactly one owner. Plus: migration of
+       an account with an in-flight cross-shard AMALGAMATE holding it.
+
+Exit criteria
+  - Cross-shard percentage of arity-2 operations measurably drops and
+    throughput measurably rises after resharding, on a workload with real
+    affinity structure.
+  - Single-shard operations get measurably faster too, with the mechanism
+    explained rather than just observed.
+  - Online migration runs while the benchmark is running, with zero
+    client-visible errors (only retries).
+
+Concepts: Schism/hypergraph partitioning, balance vs cut trade-off, epochs and
+stale routing, safe key handoff ordering, using an unaffected subset of the
+workload as a control group.
+
+================================================================================
+M9 - PERFORMANCE PUSH TO ~3000 TPS                  (est. 5-8 days)
+================================================================================
+Do them in this order and record throughput + p99 after each step; that table
+is a README centerpiece.
+
+  9.1  Confirm pipelining is real (leader never blocks on ACCEPTED).
+  9.2  Group commit in storage. ARCHITECTURE 15.2 has the exact recipe; the
+       three settings that must agree are hibernate.jdbc.batch_size (= the
+       config's groupCommitMaxBatch), order_inserts=true, and an explicit
+       flush()/clear() at the batch boundary. Assert the STATEMENT COUNT for a
+       batch of B entries, not just the throughput - every one of those
+       settings fails silently, and a sagging curve at large B is the only
+       symptom you would otherwise get. If the number is disappointing, profile
+       before concluding it is the ORM: the expected bound here is fsync, and
+       the carve-out option for paxos_log is limitation 16, not a first resort.
+  9.3  Request batching into ACCEPT messages.
+  9.4  Fully async RPC; no blocking gets on the hot path.
+  9.5  gRPC bidirectional streaming between replicas.
+  9.6  Profile with async-profiler; fix what the flame graph shows, not what
+       you assume.
+  9.7  Checkpointing + log truncation. Election time no longer grows with
+       the log (2.8); what this still bounds is the log on disk, restart
+       time, and electing a candidate that is far behind.
+
+Exit criteria
+  - >= 1000 read-write txn/s per cluster on your machine, ~3000 aggregate, with
+    the optimization ladder table and one flame graph in the README.
+
+================================================================================
+M10 - VERIFICATION, OBSERVABILITY, PACKAGING        (est. 5-8 days)
+================================================================================
+Tasks
+ 10.1  verify/: history recorder + linearizability checking harness
+       (Porcupine or Knossos via a small adapter, or your own checker).
+ 10.2  Scale the DST sweep: thousands of seeds in CI, invariants I1-I11 always
+       on (note the restated I1 and I6 and the new I9/I10/I11 in ARCHITECTURE
+       17.2). Start docs/bugs-found.md now if you have not already.
+ 10.3  chaos/ CLI (kill, kill-leader, partition, heal, delay, drop, clock-skew,
+       pause).
+ 10.4  OpenTelemetry tracing end to end; Jaeger; capture the cross-shard
+       waterfall screenshot. Give read-resolution its own span, and capture the
+       AMALGAMATE-vs-DEPOSIT_CHECKING side-by-side - one deep and forked, one a
+       single short bar. That pair explains the architecture faster than any
+       diagram (ARCHITECTURE section 18).
+ 10.5  Prometheus + Grafana; commit the dashboard JSON.
+ 10.6  docker-compose: 9 replicas + control plane + 2 gateways + Prometheus +
+       Grafana + Jaeger, one command.
+ 10.7  GitHub Actions: build, unit tests, a 60-second DST sweep, invariant
+       check, on every push.
+ 10.8  README as the product: architecture diagram, the three protocol flow
+       diagrams, design decisions with trade-offs, benchmark graphs, known
+       limitations (ARCHITECTURE section 22), what you would do differently.
+ 10.9  A 3-minute demo video and a GIF at the top of the README: kill the
+       leader, watch throughput dip and recover. Record 7.8's run, so the GIF
+       and the measured graph show the same event.
+ 10.10 Optional, last, and strictly time-boxed: a read-only live topology
+       dashboard (clusters, leaders, lock table, in-flight 2PC). Never let it
+       become the project.
+
+Exit criteria
+  - `docker compose up` gives a working system with dashboards.
+  - CI is green and the badge is in the README.
+  - A stranger can understand what the system does in 90 seconds of README.
+
+================================================================================
+STRETCH GOALS (only after M10 - each is a strong extra line, none is required)
+================================================================================
+  S1  Pluggable consensus SPI with Raft or PBFT as a second implementation.
+      "Multi-Paxos for crash faults, PBFT for Byzantine" is a strong line, and
+      the SPI proves the abstraction is real.
+  S2  TLA+ / PlusCal spec of the atomic-commit state machine (not all of
+      Paxos), model-checked for 2 shards x 3 nodes. About two days.
+  S3  Replicate the control plane / shard map in its own Paxos group.
+  S4  Generalize 2PC to N participants. The ResolvedTxn/delta representation
+      already supports it; SmallBank has no operation that would exercise it,
+      so this needs a workload extension to be worth anything.
+  S4b FIELD-GRANULARITY LOCKING (ARCHITECTURE 7.6). Lock savings and checking
+      separately, turn TRANSACT_SAVINGS on, and measure the abort-rate delta
+      across Zipfian thetas. Watch for lock upgrades reintroducing deadlock -
+      that hazard is the interesting part, and "I measured that it bought 3%"
+      is a better line than either doing it silently or not doing it.
+  S4c The rest of canonical SmallBank as written in the paper, plus a TPC-C
+      New-Order as a second workload behind the same Operation interface. If
+      the sealed Operation type was designed right, a second workload is a new
+      set of records and a new resolution table, and nothing in consensus/,
+      txn/ or storage/ changes at all. That is the strongest possible evidence
+      that the abstraction is real rather than asserted.
+  S5  Multi-datacenter latency modelling in the simulator.
+  S6  Follower reads with bounded staleness as a fourth consistency level.
+
+================================================================================
+IF YOU RUN OUT OF TIME
+================================================================================
+M0-M8 finished, tested, measured and documented beats M0-M10 half-working.
+Scope discipline is itself a hiring signal. The minimum set that still tells a
+complete story: M0, M1, M2, M3, M4, M7, M8, and the README from M10.
+
+FOR A PORTFOLIO AIMED AT REFERRALS (added 2026-12-05): all of M7 (7.7-7.13
+included), M10.1 (the linearizability checker), and M10.8/10.9 (the README
+and the failover GIF) rank ABOVE M9's 3000 TPS. A reviewer trusts a system
+that is measured honestly and checked mechanically more than a fast number
+from nine JVMs on one laptop, which they will discount anyway.
+
+SMALLBANK-SPECIFIC TRIAGE, if you have to cut inside a milestone:
+  KEEP    all five operations. Cutting to four removes either the read half of
+          the workload or one of the two cross-shard shapes, and the whole
+          argument of the project rests on having both arities present.
+  KEEP    the fee ledger. It is one table and one counter, and without it your
+          headline correctness invariant degrades from an equality to an
+          inequality, which is a real loss of rigour for almost no saving.
+  KEEP    per-operation metrics and histograms. Aggregates over a mixed
+          workload are close to uninformative, and retrofitting the labels
+          means re-running every benchmark.
+  CUT     TRANSACT_SAVINGS, and say in the README that runs are short enough
+          that savings drift does not matter. It is an honest, bounded
+          limitation.
+  CUT     field-granularity locking entirely. It is a stretch goal, not a gap.
+  CUT     the serial read-resolution variant (task 4.7) once the parallel path
+          is differential-tested. It is a comparison, not a requirement.
+================================================================================

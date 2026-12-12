@@ -1,0 +1,17 @@
+# 02 - cross-shard SEND_PAYMENT and AMALGAMATE over 2PC (ROADMAP 4.4-4.7).
+# config/cluster-3x3.yaml: c1 owns 1-3000, c2 3001-6000, c3 6001-9000. Every account
+# starts at S=10 C=10. N1's cluster always coordinates (ARCHITECTURE 11.0).
+# Uses accounts 10-13, 3010, 6011-6013 only.
+set,command,liveNodes
+1,SP(10, 3010, 4)            # c1 coordinates, c2 participates: COMMITTED
+ ,PrintBalance 10            # S=10 C=6 (16) on n1, n2, n3
+ ,PrintBalance 3010          # S=10 C=14 (24) on n4, n5, n6
+ ,SP(11, 6011, 50)           # C(11) = 10 < 50: ABORTED_INSUFFICIENT_FUNDS, decided on c1 alone
+ ,PrintBalance 6011          # untouched: S=10 C=10 (20)
+2,AMG(12, 6012)              # M = S + C = 20, read and frozen on c1: 12 -> (0, 0), C(6012) = 30
+ ,BAL(12)                    # S=0 C=0 (0)
+ ,BAL(6012)                  # S=10 C=30 (40)
+ ,AMG(12, 6013)              # 12 is empty now: commits, and moves 0
+ ,BAL(6013)                  # S=10 C=10 (20)
+ ,SP(13, 13, 1)              # INVALID_ARGUMENT: the same account twice
+ ,PrintStatus 1              # a cross-shard seq shows two rows per node: P:E C:E

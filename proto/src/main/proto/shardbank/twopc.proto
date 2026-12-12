@@ -1,0 +1,63 @@
+syntax = "proto3";
+package shardbank;
+option java_multiple_files = true;
+option java_package = "io.shardbank.proto";
+option java_outer_classname = "TwoPCProto";
+
+import "shardbank/common.proto";
+
+message TPCPrepare {
+  fixed64 txn_id = 1;
+  TxnType op_type = 2;
+  repeated AccountDelta deltas = 3;
+  int32 coordinator_cluster = 4;
+}
+
+message TPCPrepared {
+  fixed64 txn_id = 1;
+}
+
+message TPCCommit {
+  fixed64 txn_id = 1;
+}
+
+message TPCAbort {
+  fixed64 txn_id = 1;
+}
+
+enum TxnOutcome {
+  TXN_OUTCOME_UNSPECIFIED = 0;
+  TXN_OUTCOME_COMMITTED   = 1;
+  TXN_OUTCOME_ABORTED     = 2;
+  TXN_OUTCOME_UNKNOWN     = 3;  // legal only in TPCStatusResp
+}
+
+message TPCAck {
+  fixed64 txn_id = 1;
+  TxnOutcome outcome = 2;
+  // ROADMAP 6.3: a seq of the participant's log at or past its outcome row, so the
+  // coordinator's COMMITTED can carry it into the client's session token. 0 = not known.
+  int64 seq = 3;
+}
+
+enum AbortReason {
+  ABORT_REASON_UNSPECIFIED  = 0;
+  ABORT_REASON_LOCK_CONFLICT = 1;  // N2 held by another txn — the common case
+  ABORT_REASON_NOT_OWNER     = 2;  // stale shard epoch; I don't own N2 at this epoch
+  ABORT_REASON_NO_QUORUM     = 3;  // can't replicate my 'P'; explicit fast no
+  ABORT_REASON_INVALID_DELTA = 4;  // deltas failed shape validation — a coordinator bug
+}
+
+message TPCAbortVote {
+  fixed64 txn_id = 1;
+  AbortReason reason = 2;
+}
+
+message TPCStatusReq {
+  fixed64 txn_id = 1;
+}
+
+message TPCStatusResp {
+  fixed64 txn_id = 1;
+  TxnOutcome outcome = 2;
+}

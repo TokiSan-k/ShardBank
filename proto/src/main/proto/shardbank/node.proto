@@ -1,0 +1,60 @@
+syntax = "proto3";
+package shardbank;
+option java_multiple_files = true;
+option java_package = "io.shardbank.proto";
+option java_outer_classname = "NodeProto";
+
+import "shardbank/client.proto";
+import "shardbank/common.proto";
+import "shardbank/consensus.proto";
+import "shardbank/twopc.proto";
+
+message Ping{
+  int64 nonce = 1;
+  int64 sent_at_nanos = 2;
+}
+
+message Pong {
+  int64 nonce = 1;
+  int64 sent_at_nanos = 2;
+}
+
+message NodeMessageEnvelope {
+  Header header = 1;
+  oneof payload {
+
+    Accept accept = 2;
+    Accepted accepted = 3;
+    Commit commit = 4;
+    Heartbeat heartbeat = 5;
+    HeartbeatAck heartbeat_ack = 6;
+    TPCPrepare tpc_prepare = 7;
+    TPCPrepared tpc_prepared = 8;
+    TPCCommit tpc_commit = 9;
+    TPCAbort tpc_abort = 10;
+    TPCAck tpc_ack = 11;
+    TPCAbortVote tpc_abort_vote = 12;
+
+
+
+    Prepare prepare = 16;
+    Promise promise = 17;
+    NewView new_view = 18;
+    CatchUpReq catch_up_req = 19;
+    CatchUpResp catch_up_resp = 20;
+    TPCStatusReq tpc_status_req = 21;
+    TPCStatusResp tpc_status_resp = 22;
+    Ping ping = 23;
+    Pong pong = 24;
+    // ROADMAP 1.7: a follower forwards a client's request to its leader, and the leader
+    // sends the reply back to that follower, which holds the client's call open.
+    ClientRequest client_request = 25;
+    ClientReply client_reply = 26;
+  }
+}
+
+message DeliveryAck {}
+
+service NodeService {
+  rpc Deliver(NodeMessageEnvelope) returns (DeliveryAck);
+}

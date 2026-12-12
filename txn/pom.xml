@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>io.shardbank</groupId>
+        <artifactId>shardbank</artifactId>
+        <version>1.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>txn</artifactId>
+
+    <!-- ARCHITECTURE 5: txn/ depends on core, consensus and the storage SPI, and
+         nothing depends on txn/ except replica/. Never the other way round.
+         shard/ too, for ShardMap and Router only: the leader re-checks every request's
+         routing (ROADMAP 3.2), and both are pure, so the sans-IO rule still holds. -->
+    <dependencies>
+        <dependency><groupId>io.shardbank</groupId><artifactId>core</artifactId></dependency>
+        <dependency><groupId>io.shardbank</groupId><artifactId>storage</artifactId></dependency>
+        <dependency><groupId>io.shardbank</groupId><artifactId>consensus</artifactId></dependency>
+        <dependency><groupId>io.shardbank</groupId><artifactId>shard</artifactId></dependency>
+    </dependencies>
+
+</project>

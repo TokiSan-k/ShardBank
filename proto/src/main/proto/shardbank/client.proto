@@ -1,0 +1,69 @@
+syntax = "proto3";
+package shardbank;
+option java_multiple_files = true;
+option java_package = "io.shardbank.proto";
+option java_outer_classname = "ClientProto";
+
+import "shardbank/common.proto";
+
+// ARCHITECTURE 8, CLIENT (ROADMAP 1.7). level and session_seq joined at M6 (ROADMAP 6.3, 6.4).
+message ClientRequest {
+  ClientRef client = 1;
+  Operation op = 2;
+  int64 map_epoch = 3;   // the epoch of the map the client routed with; nothing reads it until M8
+  // How fresh a BALANCE must be (ARCHITECTURE 12.3). Writes ignore it: every write is linearizable.
+  ConsistencyLevel level = 4;
+  // SESSION only: the highest seq of the target cluster's log this client has seen - its
+  // session token. 0 on every other level, and on a client that has seen nothing yet.
+  int64 session_seq = 5;
+}
+
+// Unset reads as LINEARIZABLE, not as a refusal: a client that never heard of levels gets
+// exactly what it always got.
+enum ConsistencyLevel {
+  CONSISTENCY_LEVEL_UNSPECIFIED = 0;
+  CONSISTENCY_LEVEL_LINEARIZABLE = 1;
+  CONSISTENCY_LEVEL_SESSION = 2;
+  CONSISTENCY_LEVEL_EVENTUAL = 3;
+}
+
+enum Outcome {
+  OUTCOME_UNSPECIFIED = 0;
+  OUTCOME_COMMITTED = 1;
+  OUTCOME_ABORTED_CONTENDED = 2;
+  OUTCOME_ABORTED_INSUFFICIENT_FUNDS = 3;
+  OUTCOME_WRONG_SHARD = 4;
+  OUTCOME_INVALID_ARGUMENT = 5;
+}
+
+// The whole row, so a BALANCE never shows savings from one moment and checking from another (12.0).
+message AccountBalance {
+  int32 account = 1;
+  int64 savings = 2;
+  int64 checking = 3;
+}
+
+message WrongShard {
+  int64 map_epoch = 1;
+  map<int32, int32> owners = 2;   // account -> the cluster id that owns it
+}
+
+message ClientReply {
+  ClientRef client = 1;
+  Outcome outcome = 2;
+  // Both set, or both unset: a follower answering a SESSION or EVENTUAL read may know no leader.
+  Ballot ballot = 3;
+  int32 leader_hint = 4;
+  bool penalty_applied = 5;
+  AccountBalance balance = 6;     // set on a BALANCE reply only
+  WrongShard wrong_shard = 7;     // set on a WRONG_SHARD reply only
+  // cluster id -> how far that cluster's log had executed where this reply was made. The
+  // client keeps the highest per cluster as its session token (ROADMAP 6.3).
+  map<int32, int64> seen = 8;
+}
+
+// Served on every node's data-plane port, beside NodeService. Any node takes a request:
+// a follower forwards it to its leader and holds this call open until the answer comes back.
+service ClientService {
+  rpc Submit(ClientRequest) returns (ClientReply);
+}
